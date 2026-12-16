@@ -1,0 +1,5 @@
+{
+  "name": "Amazon Kiro",
+  "description": "将本机安装的 Amazon Kiro 命令行工具（kiro-cli）通过 ACP 接入 Cindy 作为任务执行引擎。",
+  "whenToUse": "需要使用本机安装的 Amazon Kiro（kiro-cli）执行 Cindy 任务时。"
+}

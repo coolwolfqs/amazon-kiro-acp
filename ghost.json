@@ -1,0 +1,46 @@
+{
+  "schemaVersion": 3,
+  "minCindyVersion": "0.1.184",
+  "id": "amazon-kiro-acp",
+  "name": "Amazon Kiro",
+  "description": "Run Cindy tasks with the Amazon Kiro CLI (kiro-cli) installed on this computer via ACP.",
+  "whenToUse": "Use when running Cindy tasks with Amazon Kiro through the locally installed kiro-cli.",
+  "icon": "assets/icon.png",
+  "version": "1.2.1",
+  "releaseNotes": "1. 修复真实 Cindy 桌面端（clientInfo=cindy 时 kiro-cli 自动走 v2 引擎）下上下文环仍不显示的问题：同时桥接 v2 的 _kiro.dev/metadata（contextUsagePercentage）与 v3 的 session_info_update 为标准 ACP usage_update，并将 v2 的 _kiro.dev/commands/available 映射为 compact 能力。\n2. 修复同账号远程调用在 clientInfo=cindy 时可能降级到 v2 导致无法锁定隔离 Agent 的问题：远程模式显式传入 --agent-engine v3 --workspace-trust=trusted，并在模型目录异步返回前自动等待补齐。\n3. 保留 v1.2.0 的中英文配置与更新说明、设置页宿主语言识别修复与页内语言预览切换。",
+  "entry": "main.js",
+  "launch": "resident",
+  "settingsHtml": "settings.html",
+  "locales": {
+    "en": "locales/en.json",
+    "zh-CN": "locales/zh-CN.json"
+  },
+  "readme": {
+    "en": "README.md",
+    "zh-CN": "README.zh-CN.md"
+  },
+  "node": {
+    "entry": "node/worker.cjs",
+    "protocol": "json-rpc-stdio",
+    "lifecycle": "on-demand",
+    "idleTimeoutSeconds": 30,
+    "entries": [
+      "node/kiro-acp.cjs"
+    ]
+  },
+  "harnesses": [
+    {
+      "id": "kiro",
+      "name": "Amazon Kiro",
+      "description": "Runs tasks with the Amazon Kiro CLI (kiro-cli) installed on this computer.",
+      "protocol": "acp",
+      "entry": "node/kiro-acp.cjs",
+      "locales": {
+        "zh-CN": {
+          "name": "Amazon Kiro",
+          "description": "使用本机安装的 Amazon Kiro 命令行工具（kiro-cli）运行任务。"
+        }
+      }
+    }
+  ]
+}

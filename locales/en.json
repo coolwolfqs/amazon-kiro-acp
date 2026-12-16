@@ -1,0 +1,5 @@
+{
+  "name": "Amazon Kiro",
+  "description": "Run Cindy tasks with the Amazon Kiro CLI (kiro-cli) installed on this computer via ACP.",
+  "whenToUse": "Use when running Cindy tasks with Amazon Kiro through the locally installed kiro-cli."
+}
