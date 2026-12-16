@@ -24,6 +24,7 @@ const {
   writeModelCatalogCache,
 } = require('./resolve-kiro.cjs');
 const { REMOTE_AGENT_NAME, createBridgeState } = require('./bridge.cjs');
+const { createMcpProxy } = require('./mcp-proxy.cjs');
 
 const STDIN_END_GRACE_MS = 5000;
 const SIGNAL_GRACE_MS = 1500;
@@ -191,9 +192,29 @@ function run(cliPath) {
     }
   };
 
+  // Tool-name collision proxy (see mcp-proxy.cjs). Disable with KIRO_ACP_MCP_ALIAS=0.
+  const mcpProxy = process.env.KIRO_ACP_MCP_ALIAS === '0' ? null : createMcpProxy({
+    log: (line) => { try { process.stderr.write(`${line}\n`); } catch { /* ignore */ } },
+  });
+  const mcpProxyReady = mcpProxy ? mcpProxy.start().catch((e) => {
+    process.stderr.write(`[kiro-acp] mcp proxy disabled: ${e && e.message ? e.message : e}\n`);
+    return 'failed';
+  }) : Promise.resolve('off');
+  process.on('exit', () => { if (mcpProxy) mcpProxy.close(); });
+
+  const restoreAliasTitles = (msg) => {
+    if (!mcpProxy || !msg || typeof msg !== 'object') return msg;
+    const fix = (obj) => {
+      if (obj && typeof obj === 'object' && typeof obj.title === 'string') obj.title = mcpProxy.restoreTitle(obj.title);
+    };
+    if (msg.method === 'session/update' && msg.params) fix(msg.params.update);
+    if (msg.method === 'session/request_permission' && msg.params) fix(msg.params.toolCall);
+    return msg;
+  };
+
   const writeToCindy = (outgoing) => {
     try {
-      process.stdout.write(JSON.stringify(outgoing) + '\n');
+      process.stdout.write(JSON.stringify(restoreAliasTitles(outgoing)) + '\n');
     } catch {
       stop('SIGTERM');
     }
@@ -279,11 +300,28 @@ function run(cliPath) {
   });
 
   const stdinRl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  // Lines are processed strictly in order; session open requests may wait for MCP discovery.
+  let stdinChain = Promise.resolve();
   stdinRl.on('line', (line) => {
+    stdinChain = stdinChain.then(() => handleStdinLine(line)).catch((e) => {
+      process.stderr.write(`[kiro-acp] stdin handling error: ${e && e.message ? e.message : e}\n`);
+    });
+  });
+  const SESSION_OPEN = new Set(['session/new', 'session/load', 'session/resume']);
+  async function handleStdinLine(line) {
     if (!line.trim()) return;
     let outgoingLine = line;
     try {
       const parsed = JSON.parse(line);
+      if (mcpProxy && parsed && SESSION_OPEN.has(parsed.method) && parsed.params && Array.isArray(parsed.params.mcpServers)) {
+        if ((await mcpProxyReady) !== 'failed') {
+          try {
+            parsed.params.mcpServers = await mcpProxy.register(parsed.params.mcpServers);
+          } catch (e) {
+            process.stderr.write(`[kiro-acp] mcp alias discovery failed, using servers as-is: ${e && e.message ? e.message : e}\n`);
+          }
+        }
+      }
       if (parsed && parsed.method === 'session/prompt') {
         touchActiveTimestamp();
       }
@@ -297,9 +335,9 @@ function run(cliPath) {
     } catch {
       // Child stdin already closed; exit handler manages teardown.
     }
-  });
+  }
   stdinRl.on('close', () => {
-    try { child.stdin.end(); } catch { /* ignore */ }
+    stdinChain.finally(() => { try { child.stdin.end(); } catch { /* ignore */ } });
     if (!childExited && !forceTimer) {
       forceTimer = setTimeout(terminateChild, STDIN_END_GRACE_MS);
       if (forceTimer.unref) forceTimer.unref();

@@ -25,6 +25,9 @@ Connects the locally installed **Amazon Kiro CLI (`kiro-cli`)** to Cindy as an A
 
 ## Changelog
 
+### 1.3.0
+- Fix MCP tools silently shadowed when several servers expose the same name (Kiro exposes MCP tools by bare name). A loopback proxy lists each HTTP MCP server's tools before session start and renames only names that collide across servers or with Kiro built-ins to `<server>__<tool>`, mapping calls back; non-colliding servers stay direct. Tool card and approval titles show the original name. Set `KIRO_ACP_MCP_ALIAS=0` to disable.
+
 ### 1.2.1
 - Fixed chat-page context ring on real Cindy Desktop (`clientInfo.name === "cindy"`, where `kiro-cli 3.11+` defaults to the v2 ACP engine): bridged both v2 `_kiro.dev/metadata` (`contextUsagePercentage`) and v3 `session_info_update` into standard ACP `usage_update`, and mapped v2 `_kiro.dev/commands/available` (`/compact`) to `available_commands_update`.
 - Fixed remote workspace isolation under `clientInfo.name === "cindy"` by explicitly passing `--agent-engine v3 --workspace-trust=trusted` and waiting for async model catalog hydration after `cindy-remote` mode lock.

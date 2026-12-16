@@ -25,6 +25,9 @@
 
 ## 更新日志
 
+### 1.3.0
+- 修复 MCP 工具同名被覆盖：Kiro 按裸工具名暴露 MCP 工具，多个服务同名（如 Cindy 多个服务都用 `list_tools`/`call_tool` 入口）时只剩一个，其余静默不可用。入口新增本机回环代理：建会话前列出各 HTTP MCP 服务的工具，仅对跨服务重名或与 Kiro 内置工具重名的工具改名为 `<服务>__<工具名>`，调用时还原原名；无冲突的服务保持直连。工具卡片与审批标题还原为原名。可设环境变量 `KIRO_ACP_MCP_ALIAS=0` 关闭。
+
 ### 1.2.1
 - 修复真实 Cindy 桌面端（握手 `clientInfo.name === "cindy"` 时 `kiro-cli 3.11+` 自动使用 v2 引擎）下上下文环不显示的问题：同时将 v2 的 `_kiro.dev/metadata`（`contextUsagePercentage`）与 v3 的 `session_info_update` 桥接为标准 ACP `usage_update`，并将 v2 的 `_kiro.dev/commands/available` 中的 `/compact` 映射为 Cindy 可识别的压缩能力。
 - 修复同账号远程调用在 `clientInfo.name === "cindy"` 时可能降级到 v2 的问题：远程模式显式传入 `--agent-engine v3 --workspace-trust=trusted`，并在锁定 `cindy-remote` 后等待异步模型目录补齐。
