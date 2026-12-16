@@ -25,6 +25,13 @@ Connects the locally installed **Amazon Kiro CLI (`kiro-cli`)** to Cindy as an A
 
 ## Changelog
 
+### 1.3.1
+- Fixed remote-workspace `session/new` async `config_option_update` race during `cindy-remote` mode locking so model catalogs arriving mid-lock are preserved and merged.
+- Extended leaked tool-call XML fence protection to tilde fences (`~~~`) and variable-length backtick fences (`>= 3`).
+- Scoped `usage-cache.json` and detected plan metadata to the current signed-in `accountFingerprint` so switching Kiro accounts never serves stale balances; preserved `stale` flag when quota refresh fails.
+- Hardened the loopback MCP collision proxy (`Host` loopback check, 10 MiB body cap, upstream request timeout + abort on client disconnect, unique sanitized route prefixes, exact title suffix restore).
+- Aligned with Cindy official repository review & packaging standards: removed `color-scheme:` from `settings.html`, switched to relative script path, completed 4-locale manifest declarations (`en`, `zh-CN`, `ja`, `ko`), and added offline contract & bridge/worker unit tests.
+
 ### 1.3.0
 - Fix MCP tools silently shadowed when several servers expose the same name (Kiro exposes MCP tools by bare name). A loopback proxy lists each HTTP MCP server's tools before session start and renames only names that collide across servers or with Kiro built-ins to `<server>__<tool>`, mapping calls back; non-colliding servers stay direct. Tool card and approval titles show the original name. Set `KIRO_ACP_MCP_ALIAS=0` to disable.
 

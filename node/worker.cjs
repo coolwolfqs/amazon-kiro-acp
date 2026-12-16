@@ -228,7 +228,14 @@ async function detectKiro() {
   }
   const account = parseWhoami(whoamiRes.stdout, whoamiRes.stderr, whoamiRes.code);
   const cachedUsage = readUsageCache();
-  const cachedPlan = account.signedIn && cachedUsage && cachedUsage.detail && cachedUsage.detail.plan
+  const sameCachedAccount = Boolean(
+    account.signedIn &&
+    account.fingerprint &&
+    cachedUsage &&
+    cachedUsage.accountFingerprint &&
+    cachedUsage.accountFingerprint === account.fingerprint,
+  );
+  const cachedPlan = sameCachedAccount && cachedUsage.detail && cachedUsage.detail.plan
     ? cachedUsage.detail.plan
     : null;
 
@@ -534,9 +541,30 @@ function getEffectiveUsageTtlMs(cache, nowMs) {
 }
 
 async function fetchUsageInternal({ force = false } = {}) {
+  const choice = resolveKiroChoice();
+  if (!choice.path) {
+    return { ok: false, error: 'not-installed', usage: null, detail: null };
+  }
+
+  let whoamiRes = await runKiroCommand(choice.path, ['whoami', '-f', 'json'], 8000);
+  if (!whoamiRes.ok && /unexpected argument|unknown|unrecognized/i.test(whoamiRes.stderr || '')) {
+    whoamiRes = await runKiroCommand(choice.path, ['whoami'], 8000);
+  }
+  const account = parseWhoami(whoamiRes.stdout, whoamiRes.stderr, whoamiRes.code);
+  if (!account.signedIn) {
+    return { ok: false, error: 'not-signed-in', usage: null, detail: null };
+  }
+  const currentFingerprint = account.fingerprint || null;
+
   const nowMs = Date.now();
   const cached = readUsageCache();
-  if (!force && cached && cached.usage && typeof cached.updatedAt === 'number') {
+  const sameAccount = Boolean(
+    cached &&
+    currentFingerprint &&
+    cached.accountFingerprint &&
+    cached.accountFingerprint === currentFingerprint,
+  );
+  if (!force && sameAccount && cached.usage && typeof cached.updatedAt === 'number') {
     const ttlMs = getEffectiveUsageTtlMs(cached, nowMs);
     if (nowMs - cached.updatedAt < ttlMs) {
       return {
@@ -550,11 +578,6 @@ async function fetchUsageInternal({ force = false } = {}) {
 
   if (inFlightUsage) {
     return inFlightUsage;
-  }
-
-  const choice = resolveKiroChoice();
-  if (!choice.path) {
-    return { ok: false, error: 'not-installed', usage: null, detail: null };
   }
 
   inFlightUsage = (async () => {
@@ -576,14 +599,15 @@ async function fetchUsageInternal({ force = false } = {}) {
         ok: false,
         error: res.ok ? 'unparseable' : 'exec-failed',
         message: (res.stderr || res.stdout || '').trim().slice(0, 200) || null,
-        usage: cached && cached.usage ? cached.usage : null,
-        detail: cached && cached.detail ? cached.detail : null,
-        stale: Boolean(cached && cached.usage),
+        usage: sameAccount && cached.usage ? cached.usage : null,
+        detail: sameAccount && cached.detail ? cached.detail : null,
+        stale: Boolean(sameAccount && cached.usage),
       };
     }
 
     const nextCache = {
-      ...(cached || {}),
+      ...(sameAccount && cached ? cached : (cached && typeof cached.lastActiveAt === 'number' ? { lastActiveAt: cached.lastActiveAt } : {})),
+      accountFingerprint: currentFingerprint,
       updatedAt: parsed.usage.updatedAt,
       usage: parsed.usage,
       detail: parsed.detail,

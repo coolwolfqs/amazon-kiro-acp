@@ -6,14 +6,16 @@
   "description": "Run Cindy tasks with the Amazon Kiro CLI (kiro-cli) installed on this computer via ACP.",
   "whenToUse": "Use when running Cindy tasks with Amazon Kiro through the locally installed kiro-cli.",
   "icon": "assets/icon.png",
-  "version": "1.3.0",
-  "releaseNotes": "1.3.0：修复多个 MCP 服务工具同名时只剩一个可用的问题。入口新增本机回环代理，建会话前列出各 HTTP MCP 服务的工具，仅对跨服务重名或与 Kiro 内置工具重名的工具改名为「服务__工具名」，调用时还原原名；无冲突的服务保持直连，工具卡片和审批显示原名。可用环境变量 KIRO_ACP_MCP_ALIAS=0 关闭。",
+  "version": "1.3.1",
+  "releaseNotes": "1.3.1：同步 GitHub 审查与发布规范修复：修复远程建会话异步模型目录竞态、XML 过滤完整保护 ~~~ 与多反引号代码块、额度缓存按账号指纹隔离、额度刷新失败保留过期警告，补充 ja/ko 四语言清单、移除设置页 color-scheme 限制，并加固 MCP 回环代理（Host 校验、请求体上限、超时中止、前缀去重）。",
   "entry": "main.js",
   "launch": "resident",
   "settingsHtml": "settings.html",
   "locales": {
     "en": "locales/en.json",
-    "zh-CN": "locales/zh-CN.json"
+    "zh-CN": "locales/zh-CN.json",
+    "ja": "locales/ja.json",
+    "ko": "locales/ko.json"
   },
   "readme": {
     "en": "README.md",
@@ -39,6 +41,14 @@
         "zh-CN": {
           "name": "Amazon Kiro",
           "description": "使用本机安装的 Amazon Kiro 命令行工具（kiro-cli）运行任务。"
+        },
+        "ja": {
+          "name": "Amazon Kiro",
+          "description": "このコンピューターにインストールされた Amazon Kiro CLI (kiro-cli) でタスクを実行します。"
+        },
+        "ko": {
+          "name": "Amazon Kiro",
+          "description": "이 컴퓨터에 설치된 Amazon Kiro CLI(kiro-cli)로 작업을 실행합니다."
         }
       }
     }

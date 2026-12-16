@@ -70,3 +70,41 @@ test('no collisions leaves list untouched', async () => {
   assert.deepStrictEqual(out, list);
   proxy.close(); a.srv.close(); b.srv.close();
 });
+
+test('blocks non-loopback Host headers and deduplicates colliding sanitized prefixes', async () => {
+  const a = await fakeServer(['call_tool']);
+  const b = await fakeServer(['call_tool']);
+  const proxy = createMcpProxy();
+  await proxy.start();
+  const servers = await proxy.register([
+    { type: 'http', name: 'cindy_foo_bar', url: a.url, headers: [] },
+    { type: 'http', name: 'foo_bar', url: b.url, headers: [] },
+  ]);
+
+  const la = await post(servers[0].url, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  const lb = await post(servers[1].url, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  assert.strictEqual(la.result.tools[0].name, 'foo_bar__call_tool');
+  assert.strictEqual(lb.result.tools[0].name, 'foo_bar_2__call_tool');
+  assert.strictEqual(proxy.restoreTitle('@cindy_foo_bar/foo_bar__call_tool'), '@cindy_foo_bar/call_tool');
+  assert.strictEqual(proxy.restoreTitle('@foo_bar/foo_bar_2__call_tool'), '@foo_bar/call_tool');
+
+  // DNS rebinding guard: spoofed Host header must be rejected with 403.
+  const reqRes = await new Promise((resolve, reject) => {
+    const req = http.request(
+      servers[0].url,
+      {
+        method: 'POST',
+        headers: { Host: 'evil.example:8080', 'Content-Type': 'application/json' },
+      },
+      (res) => {
+        res.resume();
+        resolve(res.statusCode);
+      },
+    );
+    req.on('error', reject);
+    req.end('{}');
+  });
+  assert.strictEqual(reqRes, 403);
+
+  proxy.close(); a.srv.close(); b.srv.close();
+});

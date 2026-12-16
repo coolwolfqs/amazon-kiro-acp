@@ -1,0 +1,5 @@
+{
+  "name": "Amazon Kiro",
+  "description": "이 컴퓨터에 설치된 Amazon Kiro CLI(kiro-cli)를 ACP를 통해 Cindy 작업 실행 엔진으로 연결합니다.",
+  "whenToUse": "로컬에 설치된 Amazon Kiro(kiro-cli)로 Cindy 작업을 실행할 때 사용합니다."
+}

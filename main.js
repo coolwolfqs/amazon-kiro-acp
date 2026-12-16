@@ -380,12 +380,15 @@
             }
             lastUsageError = res.ok ? null : (res.message || res.error || null);
           } else {
+            if (lastUsage) lastUsage = { ...lastUsage, stale: true };
             lastUsageError = res.message || res.error || 'Could not read usage from kiro-cli.';
           }
         } else {
+          if (lastUsage) lastUsage = { ...lastUsage, stale: true };
           lastUsageError = (response && response.message) || 'Could not read usage from kiro-cli.';
         }
       } catch (error) {
+        if (lastUsage) lastUsage = { ...lastUsage, stale: true };
         lastUsageError = String(error && error.message ? error.message : error).slice(0, 200);
       }
       return lastUsage;

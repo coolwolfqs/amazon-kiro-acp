@@ -1,0 +1,5 @@
+{
+  "name": "Amazon Kiro",
+  "description": "このコンピューターにインストールされた Amazon Kiro CLI (kiro-cli) を ACP 経由で Cindy のタスク実行エンジンとして利用します。",
+  "whenToUse": "ローカルにインストール済みの Amazon Kiro (kiro-cli) を使って Cindy タスクを実行する場合に使用します。"
+}

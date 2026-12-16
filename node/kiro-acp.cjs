@@ -233,7 +233,11 @@ function run(cliPath) {
     ? cachedCatalog.contextWindows
     : null;
 
+  const rawConfigWait = Number.parseInt(process.env.KIRO_ACP_CONFIG_WAIT_MS || '', 10);
+  const asyncConfigWaitMs = Number.isFinite(rawConfigWait) && rawConfigWait >= 0 ? rawConfigWait : undefined;
+
   const bridge = createBridgeState(writeToCindy, {
+    asyncConfigWaitMs,
     contextWindows: initialContextWindows,
     remoteWorkspace: remoteSandbox
       ? { dir: remoteSandbox.dir, writeAgentConfig: remoteSandbox.writeAgentConfig }

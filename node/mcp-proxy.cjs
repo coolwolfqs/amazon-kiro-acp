@@ -27,8 +27,16 @@ const KIRO_BUILTIN_TOOLS = new Set([
   'todo_list', 'subagent', 'use_aws', 'knowledge', 'introspect', 'goal', 'delegate',
 ]);
 const DISCOVERY_TIMEOUT_MS = 4000;
+const UPSTREAM_TIMEOUT_MS = 120000;
+const MAX_PROXY_BODY_BYTES = 10 * 1024 * 1024;
 const MAX_TOOL_NAME = 64;
 const HOP_HEADERS = new Set(['host', 'connection', 'content-length', 'transfer-encoding', 'keep-alive', 'authorization']);
+
+function isLoopbackHostHeader(hostHeader, expectedPort) {
+  if (typeof hostHeader !== 'string' || !hostHeader.trim()) return false;
+  const h = hostHeader.trim().toLowerCase();
+  return h === `127.0.0.1:${expectedPort}` || h === `localhost:${expectedPort}` || h === '127.0.0.1' || h === 'localhost';
+}
 
 function shortServerName(name) {
   return String(name).replace(/^cindy_/, '').replace(/[^A-Za-z0-9_-]/g, '_') || 'mcp';
@@ -139,12 +147,26 @@ function createMcpProxy(options = {}) {
   }
 
   async function handle(req, res) {
+    if (!isLoopbackHostHeader(req.headers.host, port)) {
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32000, message: 'Forbidden host' } }));
+      return;
+    }
     const m = /^\/m\/([A-Za-z0-9_-]+)(?:\/|$)/.exec(req.url || '');
     const route = m && routes.get(m[1]);
     if (!route) { res.writeHead(404).end(); return; }
 
     const chunks = [];
-    for await (const c of req) chunks.push(c);
+    let totalBytes = 0;
+    for await (const c of req) {
+      totalBytes += c.length;
+      if (totalBytes > MAX_PROXY_BODY_BYTES) {
+        res.writeHead(413, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Request body too large' } }));
+        return;
+      }
+      chunks.push(c);
+    }
     let body = chunks.length ? Buffer.concat(chunks).toString('utf8') : undefined;
     if (body) {
       try {
@@ -154,59 +176,89 @@ function createMcpProxy(options = {}) {
     }
 
     const headers = {};
-    for (const [k, v] of Object.entries(req.headers)) if (!HOP_HEADERS.has(k)) headers[k] = v;
-    Object.assign(headers, route.headers);
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (!HOP_HEADERS.has(k.toLowerCase())) headers[k] = v;
+    }
+    for (const [hk, hv] of Object.entries(route.headers)) {
+      const lower = hk.toLowerCase();
+      for (const existing of Object.keys(headers)) {
+        if (existing.toLowerCase() === lower) delete headers[existing];
+      }
+      headers[hk] = hv;
+    }
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
+    if (timeoutId.unref) timeoutId.unref();
+    const onReqClose = () => {
+      if (!res.writableEnded) controller.abort();
+    };
+    req.on('close', onReqClose);
 
     let upstream;
     try {
-      upstream = await fetch(route.url, { method: req.method, headers, body: req.method === 'GET' || req.method === 'DELETE' ? undefined : body, duplex: 'half' });
+      upstream = await fetch(route.url, {
+        method: req.method,
+        headers,
+        body: req.method === 'GET' || req.method === 'DELETE' ? undefined : body,
+        duplex: 'half',
+        signal: controller.signal,
+      });
     } catch (e) {
+      clearTimeout(timeoutId);
+      req.off('close', onReqClose);
       log(`[kiro-acp] mcp proxy upstream error (${route.name}): ${e && e.message ? e.message : e}`);
       if (!res.headersSent) res.writeHead(502, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32000, message: 'MCP upstream unreachable' } }));
       return;
     }
 
-    const outHeaders = {};
-    upstream.headers.forEach((v, k) => { if (!HOP_HEADERS.has(k) && k !== 'content-encoding') outHeaders[k] = v; });
-    const type = upstream.headers.get('content-type') || '';
-    res.writeHead(upstream.status, outHeaders);
-    if (!upstream.body) { res.end(); return; }
+    try {
+      const outHeaders = {};
+      upstream.headers.forEach((v, k) => {
+        const lower = k.toLowerCase();
+        if (!HOP_HEADERS.has(lower) && lower !== 'content-encoding') outHeaders[k] = v;
+      });
+      const type = upstream.headers.get('content-type') || '';
+      res.writeHead(upstream.status, outHeaders);
+      if (!upstream.body) { res.end(); return; }
 
-    req.on('close', () => { try { upstream.body.cancel(); } catch { /* ignore */ } });
-
-    if (type.includes('text/event-stream')) {
-      const decoder = new TextDecoder();
-      let buf = '';
-      for await (const chunk of upstream.body) {
-        buf += decoder.decode(chunk, { stream: true });
-        let i;
-        while ((i = buf.indexOf('\n')) >= 0) {
-          let line = buf.slice(0, i + 1);
-          buf = buf.slice(i + 1);
-          if (line.startsWith('data:')) {
-            const raw = line.slice(5).trim();
-            try { line = `data: ${JSON.stringify(rewriteOutgoing(route, JSON.parse(raw)))}\n`; } catch { /* keep */ }
+      if (type.includes('text/event-stream')) {
+        const decoder = new TextDecoder();
+        let buf = '';
+        for await (const chunk of upstream.body) {
+          buf += decoder.decode(chunk, { stream: true });
+          let i;
+          while ((i = buf.indexOf('\n')) >= 0) {
+            let line = buf.slice(0, i + 1);
+            buf = buf.slice(i + 1);
+            if (line.startsWith('data:')) {
+              const raw = line.slice(5).trim();
+              try { line = `data: ${JSON.stringify(rewriteOutgoing(route, JSON.parse(raw)))}\n`; } catch { /* keep */ }
+            }
+            res.write(line);
           }
-          res.write(line);
         }
+        if (buf) res.write(buf);
+        res.end();
+        return;
       }
-      if (buf) res.write(buf);
+      if (type.includes('application/json')) {
+        const text = await upstream.text();
+        try {
+          const parsed = JSON.parse(text);
+          res.end(JSON.stringify(Array.isArray(parsed) ? parsed.map((x) => rewriteOutgoing(route, x)) : rewriteOutgoing(route, parsed)));
+        } catch {
+          res.end(text);
+        }
+        return;
+      }
+      for await (const chunk of upstream.body) res.write(chunk);
       res.end();
-      return;
+    } finally {
+      clearTimeout(timeoutId);
+      req.off('close', onReqClose);
     }
-    if (type.includes('application/json')) {
-      const text = await upstream.text();
-      try {
-        const parsed = JSON.parse(text);
-        res.end(JSON.stringify(Array.isArray(parsed) ? parsed.map((x) => rewriteOutgoing(route, x)) : rewriteOutgoing(route, parsed)));
-      } catch {
-        res.end(text);
-      }
-      return;
-    }
-    for await (const chunk of upstream.body) res.write(chunk);
-    res.end();
   }
 
   async function start() {
@@ -243,6 +295,7 @@ function createMcpProxy(options = {}) {
 
     const summary = [];
     const rewritten = new Map();
+    const usedPrefixes = new Set(Array.from(routes.values(), (r) => r.prefix));
     httpServers.forEach((s, i) => {
       const names = lists[i];
       const collisions = new Set();
@@ -254,10 +307,17 @@ function createMcpProxy(options = {}) {
         for (const n of KIRO_BUILTIN_TOOLS) collisions.add(n);
       }
       if (names && collisions.size === 0) return; // nothing to fix: leave this server direct
+      const basePrefix = shortServerName(s.name);
+      let prefix = basePrefix;
+      let suffix = 2;
+      while (usedPrefixes.has(prefix)) {
+        prefix = `${basePrefix}_${suffix++}`;
+      }
+      usedPrefixes.add(prefix);
       const token = crypto.randomBytes(18).toString('base64url');
       const route = {
         name: s.name, url: s.url, headers: headerListToObject(s.headers),
-        prefix: shortServerName(s.name), collisions, aliases: new Map(),
+        prefix, collisions, aliases: new Map(),
       };
       routes.set(token, route);
       rewritten.set(s, { ...s, url: `http://127.0.0.1:${port}/m/${token}`, headers: [] });
@@ -270,9 +330,12 @@ function createMcpProxy(options = {}) {
   /** Map `@server/<alias>` titles back to the original tool name for display and approvals. */
   function restoreTitle(title) {
     if (typeof title !== 'string' || !title.includes('__')) return title;
+    const slashIdx = title.lastIndexOf('/');
+    const toolPart = slashIdx >= 0 ? title.slice(slashIdx + 1) : title;
+    const headPart = slashIdx >= 0 ? title.slice(0, slashIdx + 1) : '';
     for (const route of routes.values()) {
-      for (const [alias, orig] of route.aliases) {
-        if (title.includes(alias)) return title.split(alias).join(orig);
+      if (route.aliases.has(toolPart)) {
+        return headPart + route.aliases.get(toolPart);
       }
     }
     return title;
