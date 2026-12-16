@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Amazon Kiro Settings</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: auto;
+      font-family: inherit;
+      font-size: 13px;
+      line-height: 1.5;
+      color: var(--text-primary, #1f2328);
+      background: transparent;
+    }
+    .wrap {
+      padding: 12px 14px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .lang-switch {
+      display: inline-flex;
+      border: 1px solid var(--border-default, rgba(127, 127, 127, 0.3));
+      border-radius: 7px;
+      overflow: hidden;
+    }
+    .lang-btn {
+      padding: 3px 9px;
+      border: none;
+      border-radius: 0;
+      background: transparent;
+      color: var(--text-secondary, #656d76);
+      font-size: 11.5px;
+      cursor: pointer;
+    }
+    .lang-btn + .lang-btn {
+      border-left: 1px solid var(--border-default, rgba(127, 127, 127, 0.25));
+    }
+    .lang-btn.active {
+      background: var(--accent, #2563eb);
+      color: #ffffff;
+      font-weight: 500;
+    }
+    .card {
+      border: 1px solid var(--border-default, rgba(127, 127, 127, 0.25));
+      border-radius: 10px;
+      padding: 12px 14px;
+      background: var(--surface, rgba(127, 127, 127, 0.04));
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .title {
+      font-weight: 600;
+      font-size: 13.5px;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      border: 1px solid var(--border-default, rgba(127, 127, 127, 0.3));
+    }
+    .badge.ok {
+      color: var(--success, #1a7f37);
+      border-color: var(--success, rgba(26, 127, 55, 0.4));
+    }
+    .badge.warn {
+      color: var(--warning, #9a6700);
+      border-color: var(--warning, rgba(154, 103, 0, 0.4));
+    }
+    .badge.err {
+      color: var(--danger, #cf222e);
+      border-color: var(--danger, rgba(207, 34, 46, 0.4));
+    }
+    .badge.plan {
+      color: #2563eb;
+      border-color: rgba(37, 99, 235, 0.45);
+    }
+    .meta {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      gap: 4px 12px;
+      font-size: 12.5px;
+    }
+    .meta-k {
+      color: var(--text-secondary, #656d76);
+      white-space: nowrap;
+    }
+    .meta-v {
+      word-break: break-all;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+    }
+    .meta-v.plain {
+      font-family: inherit;
+      font-size: 12.5px;
+    }
+    .quota-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .quota-item {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .quota-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12.5px;
+    }
+    .quota-name {
+      font-weight: 500;
+    }
+    .quota-pct {
+      font-variant-numeric: tabular-nums;
+      color: var(--text-secondary, #656d76);
+      font-size: 12px;
+    }
+    .bar-track {
+      width: 100%;
+      height: 7px;
+      border-radius: 999px;
+      background: var(--border-default, rgba(127, 127, 127, 0.2));
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: var(--accent, #2563eb);
+      transition: width 0.25s ease;
+    }
+    .bar-fill.low {
+      background: var(--warning, #d97706);
+    }
+    .bar-fill.critical {
+      background: var(--danger, #cf222e);
+    }
+    .quota-sub {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11.5px;
+      color: var(--text-secondary, #656d76);
+      flex-wrap: wrap;
+    }
+    .guide-list {
+      margin: 0;
+      padding-left: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-size: 12px;
+      color: var(--text-secondary, #656d76);
+    }
+    .muted {
+      color: var(--text-secondary, #656d76);
+      font-size: 12px;
+      margin: 0;
+    }
+    .actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    input[type="text"] {
+      flex: 1 1 220px;
+      min-width: 0;
+      padding: 6px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border-default, rgba(127, 127, 127, 0.35));
+      background: var(--surface, transparent);
+      color: inherit;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+    }
+    button {
+      padding: 6px 12px;
+      border-radius: 7px;
+      border: 1px solid var(--border-default, rgba(127, 127, 127, 0.35));
+      background: var(--surface, transparent);
+      color: inherit;
+      font-size: 12.5px;
+      cursor: pointer;
+    }
+    button.primary {
+      background: var(--accent, #2563eb);
+      border-color: var(--accent, #2563eb);
+      color: #ffffff;
+    }
+    button:disabled {
+      opacity: 0.55;
+      cursor: default;
+    }
+    .feedback {
+      font-size: 12px;
+      margin: 0;
+    }
+    .feedback.err {
+      color: var(--danger, #cf222e);
+    }
+    .feedback.ok {
+      color: var(--success, #1a7f37);
+    }
+    a {
+      color: var(--accent, #2563eb);
+      text-decoration: none;
+    }
+    a:hover {
+      text-decoration: underline;
+    }
+    [hidden] {
+      display: none !important;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="topbar">
+      <span class="muted" id="t-lang-hint">Display language follows Cindy</span>
+      <div class="lang-switch" role="group" aria-label="Language preview">
+        <button class="lang-btn active" id="btn-lang-auto" type="button">Auto</button>
+        <button class="lang-btn" id="btn-lang-zh" type="button">中文</button>
+        <button class="lang-btn" id="btn-lang-en" type="button">EN</button>
+      </div>
+    </div>
+
+    <section class="card">
+      <div class="row">
+        <span class="title" id="t-status-title">Kiro CLI Status</span>
+        <span class="badge" id="status-badge">Checking…</span>
+      </div>
+      <div class="meta">
+        <span class="meta-k" id="t-version-label">Version</span>
+        <span class="meta-v" id="v-version">—</span>
+        <span class="meta-k" id="t-path-label">Executable</span>
+        <span class="meta-v" id="v-path">—</span>
+        <span class="meta-k" id="t-account-label">Account</span>
+        <span class="meta-v plain" id="v-account">—</span>
+        <span class="meta-k" id="t-models-label">Models</span>
+        <span class="meta-v plain" id="v-models">—</span>
+      </div>
+      <p class="feedback err" id="status-detail" hidden></p>
+      <div class="actions">
+        <button id="btn-recheck" type="button">Check again</button>
+        <button id="btn-open-providers" type="button" hidden>Open Model Providers</button>
+      </div>
+      <p class="muted" id="t-provider-hint">Manage Amazon Kiro models, quota, and default selection under Settings → Model Providers → Amazon Kiro.</p>
+    </section>
+
+    <section class="card" id="usage-card">
+      <div class="row">
+        <span class="title" id="t-usage-title">Credits &amp; Quota</span>
+        <span class="badge plan" id="usage-plan-badge" hidden></span>
+      </div>
+      <div class="quota-list" id="usage-list"></div>
+      <p class="muted" id="usage-empty">Sign in with kiro-cli to view credit balance.</p>
+      <p class="feedback err" id="usage-error" hidden></p>
+      <div class="row">
+        <span class="muted" id="usage-updated"></span>
+        <button id="btn-refresh-usage" type="button">Refresh quota</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="title" id="t-custom-path-title">Custom kiro-cli Path (Optional)</div>
+      <p class="muted" id="t-custom-path-desc">Leave blank for automatic detection (PATH and ~/.local/bin). Specify an absolute path if kiro-cli is installed elsewhere.</p>
+      <div class="actions">
+        <input id="input-path" type="text" placeholder="/Users/you/.local/bin/kiro-cli" autocomplete="off" spellcheck="false">
+        <button id="btn-save-path" class="primary" type="button">Save path</button>
+        <button id="btn-clear-path" type="button">Auto-detect</button>
+      </div>
+      <p class="feedback" id="path-feedback" hidden></p>
+    </section>
+
+    <section class="card">
+      <div class="title" id="t-guide-title">Configuration &amp; Features</div>
+      <ul class="guide-list">
+        <li id="t-guide-1"></li>
+        <li id="t-guide-2"></li>
+        <li id="t-guide-3"></li>
+        <li id="t-guide-4"></li>
+      </ul>
+      <p class="muted">
+        <a id="t-setup-link" href="https://kiro.dev/cli/">Kiro CLI documentation ↗</a>
+      </p>
+    </section>
+  </div>
+  <script src="/settings.js"></script>
+</body>
+</html>
