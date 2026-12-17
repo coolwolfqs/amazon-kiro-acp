@@ -180,6 +180,49 @@ function saveEngineMode(mode) {
   return { ok: true, engineMode: normalized };
 }
 
+function readProAuthConfig() {
+  const cfg = readConfig();
+  const pro = cfg && cfg.proAuth && typeof cfg.proAuth === 'object' ? cfg.proAuth : {};
+  const identityProvider = typeof pro.identityProvider === 'string' ? pro.identityProvider.trim() : '';
+  const region = typeof pro.region === 'string' ? pro.region.trim() : '';
+  return { identityProvider, region };
+}
+
+function saveProAuthConfig(input = {}) {
+  const rawProvider = typeof input.identityProvider === 'string' ? input.identityProvider.trim() : '';
+  const rawRegion = typeof input.region === 'string' ? input.region.trim() : '';
+  if (rawProvider.length > 256 || /[\0\r\n\s]/.test(rawProvider) || rawProvider.startsWith('-')) {
+    return { ok: false, error: 'invalid-identity-provider', detail: 'Identity provider URL or email contains invalid characters.' };
+  }
+  if (rawRegion && !/^[a-z]{2}(?:-[a-z]+)+-\d{1,2}$/.test(rawRegion)) {
+    return { ok: false, error: 'invalid-region', detail: 'AWS region must look like us-east-1 or eu-west-1.' };
+  }
+  const cfg = readConfig();
+  if (!rawProvider && !rawRegion) {
+    delete cfg.proAuth;
+  } else {
+    cfg.proAuth = {
+      ...(rawProvider ? { identityProvider: rawProvider } : {}),
+      ...(rawRegion ? { region: rawRegion } : {}),
+    };
+  }
+  if (Object.keys(cfg).length === 0) {
+    try { fs.rmSync(getConfigFilePath(), { force: true }); } catch { /* ignore */ }
+    clearResolveCache();
+  } else {
+    writeConfig(cfg);
+  }
+  return { ok: true, proAuth: readProAuthConfig() };
+}
+
+function clearUsageCache(baseDir) {
+  try {
+    fs.rmSync(getUsageCacheFilePath(baseDir), { force: true });
+  } catch {
+    // Ignore cleanup errors.
+  }
+}
+
 function isVersionAtLeast(versionStr, minMajor, minMinor = 0, minPatch = 0) {
   const m = String(versionStr || '').trim().match(/^v?(\d+)\.(\d+)\.(\d+)/);
   if (!m) return false;
@@ -962,6 +1005,7 @@ module.exports = {
   cleanupStaleTempDirs,
   clearCustomPath,
   clearResolveCache,
+  clearUsageCache,
   clearUsageRetryState,
   formatContextShort,
   formatNumberCompact,
@@ -986,6 +1030,7 @@ module.exports = {
   readJsonFile,
   readLastActiveAt,
   readModelCatalogCache,
+  readProAuthConfig,
   readSavedPath,
   readUsageCache,
   readUsageRetryState,
@@ -993,6 +1038,7 @@ module.exports = {
   runKiroCommand,
   saveCustomPath,
   saveEngineMode,
+  saveProAuthConfig,
   spawnKiro,
   touchActiveTimestamp,
   verifyKiroExecutable,

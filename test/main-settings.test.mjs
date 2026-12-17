@@ -6,7 +6,7 @@ import vm from 'node:vm';
 
 const pluginDir = path.resolve(import.meta.dirname, '..');
 
-test('main.js publishes standaloneProvider capabilities, guestWorkspace, 3 account methods, and forwards cli-progress', async () => {
+test('main.js publishes standaloneProvider capabilities, guestWorkspace, hostToolsOnly, 4 account methods, and forwards cli-progress', async () => {
   const source = fs.readFileSync(path.join(pluginDir, 'main.js'), 'utf8');
   const publishedPayloads = [];
   const kvWrites = [];
@@ -97,9 +97,11 @@ test('main.js publishes standaloneProvider capabilities, guestWorkspace, 3 accou
   assert.equal(latest.reportsUsage, true);
   assert.equal(latest.remoteWorkspace, true);
   assert.equal(latest.guestWorkspace, true);
-  assert.equal(latest.accounts.methods.length, 3);
+  assert.equal(latest.hostToolsOnly, true);
+  assert.equal(latest.accounts.methods.length, 4);
   assert.equal(latest.accounts.methods[0].id, 'kiro-google');
   assert.equal(latest.accounts.methods[0].label, 'Google 账号（Kiro）');
+  assert.equal(latest.accounts.methods[3].id, 'kiro-iam-idc');
 
   // Verify cli-progress host notification forwards to BroadcastChannel.
   assert.equal(typeof hostMessageListener, 'function');

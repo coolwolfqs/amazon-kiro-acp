@@ -15,6 +15,7 @@ const path = require('node:path');
 const readline = require('node:readline');
 const {
   cleanupStaleTempDirs,
+  clearUsageCache,
   killTree,
   parseListModelsJson,
   readEngineMode,
@@ -27,9 +28,11 @@ const {
 } = require('./resolve-kiro.cjs');
 const {
   ACCOUNT_DIR_EXIT_CODE,
+  bindHostToolsStorageToSandbox,
   buildAccountEnv,
   buildGuestHomeSandbox,
   getAccountCacheDir,
+  hasStoredSessionInDir,
   isIsolationUnverified,
   safeRemoveSandboxDir,
   validateAccountDir,
@@ -89,20 +92,25 @@ function exitCodeFor(code, signal) {
   return 1;
 }
 
-function createRemoteWorkspaceSandbox({ guestWorkspace = false, accountDir = null } = {}) {
-  const prefix = guestWorkspace ? 'cindy-kiro-guest-' : 'cindy-kiro-remote-';
+function createRemoteWorkspaceSandbox({ guestWorkspace = false, hostToolsOnly = false, accountDir = null } = {}) {
+  const prefix = hostToolsOnly
+    ? 'cindy-kiro-hosttools-'
+    : (guestWorkspace ? 'cindy-kiro-guest-' : 'cindy-kiro-remote-');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  const agentsDir = path.join(dir, '.kiro', 'agents');
-  fs.mkdirSync(agentsDir, { recursive: true, mode: 0o700 });
+  let activeAgentsDir = path.join(dir, '.kiro', 'agents');
+  fs.mkdirSync(activeAgentsDir, { recursive: true, mode: 0o700 });
 
   let guestHomeSandbox = null;
-  if (guestWorkspace) {
+  if (guestWorkspace || hostToolsOnly) {
     guestHomeSandbox = buildGuestHomeSandbox(dir, accountDir);
   }
+  let boundStorageDir = null;
 
-  const basePrompt = guestWorkspace
-    ? 'You are operating in an isolated Cindy guest workspace. All project files and commands belong to the guest session and MUST be accessed solely through the Cindy MCP tools attached to this session. Do not attempt to access local files, web tools, or personal configurations.'
-    : 'You are operating on a Cindy remote workspace. All project files and shell commands exist on the remote computer and MUST be accessed solely through the Cindy MCP tools attached to this session.';
+  const basePrompt = hostToolsOnly
+    ? 'You are operating in a Cindy host-tools-only app session. All actions MUST be performed solely through the single attached Cindy HTTP MCP server. Built-in file, shell, web, and personal tools are disabled.'
+    : (guestWorkspace
+        ? 'You are operating in an isolated Cindy guest workspace. All project files and commands belong to the guest session and MUST be accessed solely through the Cindy MCP tools attached to this session. Do not attempt to access local files, web tools, or personal configurations.'
+        : 'You are operating on a Cindy remote workspace. All project files and shell commands exist on the remote computer and MUST be accessed solely through the Cindy MCP tools attached to this session.');
 
   const writeAgentConfig = (mcpServerNames, systemPromptText) => {
     const tools = Array.isArray(mcpServerNames)
@@ -115,19 +123,42 @@ function createRemoteWorkspaceSandbox({ guestWorkspace = false, accountDir = nul
       : basePrompt;
     const agentConfig = {
       name: REMOTE_AGENT_NAME,
-      description: guestWorkspace
-        ? 'Isolated Cindy guest workspace agent (session MCP tools only, local built-in tools & personal data disabled)'
-        : 'Isolated Cindy remote workspace agent (remote MCP tools only, local built-in tools disabled)',
+      description: hostToolsOnly
+        ? 'Isolated Cindy host-tools-only app agent (single HTTP MCP server only, built-in & user tools disabled)'
+        : (guestWorkspace
+            ? 'Isolated Cindy guest workspace agent (session MCP tools only, local built-in tools & personal data disabled)'
+            : 'Isolated Cindy remote workspace agent (remote MCP tools only, local built-in tools disabled)'),
       prompt,
       tools,
       mcpServers: {},
       includeMcpJson: false,
     };
+    fs.mkdirSync(activeAgentsDir, { recursive: true, mode: 0o700 });
     fs.writeFileSync(
-      path.join(agentsDir, `${REMOTE_AGENT_NAME}.json`),
+      path.join(activeAgentsDir, `${REMOTE_AGENT_NAME}.json`),
       JSON.stringify(agentConfig, null, 2) + '\n',
       { mode: 0o600 },
     );
+  };
+
+  const bindStorageDirectory = (rawStorageDir) => {
+    if (!hostToolsOnly || !guestHomeSandbox) {
+      return { ok: false, error: 'Storage directory binding is only supported in host-tools-only mode.' };
+    }
+    const res = bindHostToolsStorageToSandbox(
+      guestHomeSandbox.guestHome,
+      rawStorageDir,
+      guestHomeSandbox.linkedPaths,
+    );
+    if (!res.ok) return res;
+    boundStorageDir = res.resolvedStorageDir;
+    activeAgentsDir = res.agentsDir;
+    return res;
+  };
+
+  const hasStoredSession = (sessionId) => {
+    if (!boundStorageDir) return false;
+    return hasStoredSessionInDir(boundStorageDir, sessionId);
   };
 
   // Seed empty tools before first session/new so even initial discovery sees the agent.
@@ -141,6 +172,8 @@ function createRemoteWorkspaceSandbox({ guestWorkspace = false, accountDir = nul
     dir,
     env: guestHomeSandbox ? guestHomeSandbox.env : null,
     writeAgentConfig,
+    bindStorageDirectory: hostToolsOnly ? bindStorageDirectory : undefined,
+    hasStoredSession: hostToolsOnly ? hasStoredSession : undefined,
     cleanup,
   };
 }
@@ -175,10 +208,18 @@ function run(cliPath, verifiedAccountDir) {
   }
 
   let remoteSandbox = null;
+  let localIsolatedCwd = null;
+  const cleanupLocalCwd = () => {
+    if (!localIsolatedCwd) return;
+    const dirToClean = localIsolatedCwd;
+    localIsolatedCwd = null;
+    try { fs.rmSync(dirToClean, { recursive: true, force: true }); } catch { /* ignore */ }
+  };
   if (isRemoteWorkspace) {
     try {
       remoteSandbox = createRemoteWorkspaceSandbox({
         guestWorkspace: isGuestWorkspace,
+        hostToolsOnly: isHostToolsOnly,
         accountDir: verifiedAccountDir,
       });
     } catch (error) {
@@ -188,9 +229,15 @@ function run(cliPath, verifiedAccountDir) {
       );
       return;
     }
+  } else {
+    try {
+      localIsolatedCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'cindy-kiro-cwd-'));
+    } catch {
+      localIsolatedCwd = null;
+    }
   }
 
-  // Guest workspace env overrides HOME/XDG to the empty guest home (with only auth store linked).
+  // Guest/host-tools-only workspace env overrides HOME/XDG to the empty sandbox home (with only auth store linked).
   const childExtraEnv = remoteSandbox && remoteSandbox.env
     ? remoteSandbox.env
     : accountEnv;
@@ -202,12 +249,13 @@ function run(cliPath, verifiedAccountDir) {
       isRemoteWorkspace ? REMOTE_ARGS : getLocalSpawnArgs(),
       {
         stdio: ['pipe', 'pipe', 'pipe'],
-        cwd: remoteSandbox ? remoteSandbox.dir : undefined,
+        cwd: remoteSandbox ? remoteSandbox.dir : (localIsolatedCwd || undefined),
         env: childExtraEnv,
       },
     );
   } catch (error) {
     if (remoteSandbox) remoteSandbox.cleanup();
+    cleanupLocalCwd();
     exitAfterStderr(
       `[kiro-acp] Could not start kiro-cli at ${cliPath}: ${error && error.message ? error.message : String(error)}`,
       NOT_FOUND_EXIT_CODE,
@@ -228,6 +276,7 @@ function run(cliPath, verifiedAccountDir) {
     clearTimeout(forceTimer);
     clearTimeout(flushTimer);
     if (remoteSandbox) remoteSandbox.cleanup();
+    cleanupLocalCwd();
     const code = exitCode === null ? 0 : exitCode;
     if (process.stdout.writableNeedDrain) {
       process.stdout.once('drain', () => process.exit(code));
@@ -319,6 +368,8 @@ function run(cliPath, verifiedAccountDir) {
   const initialContextWindows = cachedCatalog && cachedCatalog.contextWindows && typeof cachedCatalog.contextWindows === 'object'
     ? cachedCatalog.contextWindows
     : null;
+  const fallbackModels = initialContextWindows ? Object.keys(initialContextWindows) : null;
+  const defaultModelId = cachedCatalog && typeof cachedCatalog.defaultModel === 'string' ? cachedCatalog.defaultModel : null;
 
   const rawConfigWait = Number.parseInt(process.env.KIRO_ACP_CONFIG_WAIT_MS || '', 10);
   const asyncConfigWaitMs = Number.isFinite(rawConfigWait) && rawConfigWait >= 0 ? rawConfigWait : undefined;
@@ -326,13 +377,24 @@ function run(cliPath, verifiedAccountDir) {
   const bridge = createBridgeState(writeToCindy, {
     asyncConfigWaitMs,
     contextWindows: initialContextWindows,
+    fallbackModels,
+    defaultModelId,
     remoteWorkspace: remoteSandbox
-      ? { dir: remoteSandbox.dir, writeAgentConfig: remoteSandbox.writeAgentConfig }
+      ? {
+          dir: remoteSandbox.dir,
+          writeAgentConfig: remoteSandbox.writeAgentConfig,
+          bindStorageDirectory: remoteSandbox.bindStorageDirectory,
+          hasStoredSession: remoteSandbox.hasStoredSession,
+        }
       : null,
     guestWorkspace: isGuestWorkspace,
+    hostToolsOnly: isHostToolsOnly,
     restoreTitle: mcpProxy ? (title) => mcpProxy.restoreTitle(title) : null,
     onBuiltinToolsDiscovered: mcpProxy ? (names) => mcpProxy.updateBuiltinTools(names) : null,
     onSessionClose: mcpProxy ? (sid) => mcpProxy.releaseSession(sid) : null,
+    onAuthRequired: () => {
+      clearUsageCache(accountCacheDir || undefined);
+    },
     onRemoteViolation: () => {
       stop('SIGTERM', UNSUPPORTED_MODE_EXIT_CODE);
     },
@@ -347,7 +409,7 @@ function run(cliPath, verifiedAccountDir) {
 
   // Sweep orphaned temp directories older than 24h asynchronously after startup.
   setImmediate(() => {
-    cleanupStaleTempDirs(['cindy-kiro-remote-', 'cindy-kiro-guest-']);
+    cleanupStaleTempDirs(['cindy-kiro-remote-', 'cindy-kiro-guest-', 'cindy-kiro-hosttools-', 'cindy-kiro-cwd-']);
   });
 
   // Refresh per-model context windows asynchronously in the background if stale (> 30m).
@@ -478,6 +540,7 @@ function run(cliPath, verifiedAccountDir) {
     stdoutClosed = true;
     exitCode = NOT_FOUND_EXIT_CODE;
     if (remoteSandbox) remoteSandbox.cleanup();
+    cleanupLocalCwd();
     exitAfterStderr(
       `[kiro-acp] Failed to run kiro-cli: ${error && error.message ? error.message : String(error)}`,
       NOT_FOUND_EXIT_CODE,
@@ -513,6 +576,7 @@ function run(cliPath, verifiedAccountDir) {
   process.on('exit', () => {
     if (!childExited) killTree(child, 'SIGKILL');
     if (remoteSandbox) remoteSandbox.cleanup();
+    cleanupLocalCwd();
   });
 }
 

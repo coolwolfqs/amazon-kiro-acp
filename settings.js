@@ -19,6 +19,7 @@
   var busyUsage = false;
   var busyCli = false;
   var busyEngine = false;
+  var busyProAuth = false;
   var busyDiag = false;
   var lastVisibleDetectAt = 0;
   var activeDetectReqId = null;
@@ -26,6 +27,7 @@
   var activeUsageReqId = null;
   var activeCliReqId = null;
   var activeEngineReqId = null;
+  var activeProAuthReqId = null;
   var activeDiagReqId = null;
   var detectRetryTimer = null;
   var detectTimeoutTimer = null;
@@ -37,8 +39,11 @@
   var cliTimeoutTimer = null;
   var engineRetryTimer = null;
   var engineTimeoutTimer = null;
+  var proAuthRetryTimer = null;
+  var proAuthTimeoutTimer = null;
   var diagRetryTimer = null;
   var diagTimeoutTimer = null;
+  var proAuthHydrated = false;
 
   var STRINGS = {
     'en': {
@@ -84,6 +89,16 @@
       engineDesc: 'Auto uses Kiro v3 engine for live context ring, /compact, mid-turn steering, and plan checklists. Switch to v2 only for legacy compatibility.',
       engineSaved: 'Engine mode saved ({mode}). Applies to new sessions.',
       engineError: 'Failed to update engine mode: {detail}',
+      proAuthTitle: 'AWS IAM Identity Center (Pro, Optional)',
+      proAuthDesc: 'Configure your organization start URL or work email and AWS region before adding a Pro account in Model Providers. No secrets are stored here.',
+      proProviderPlaceholder: 'Start URL or work email (e.g. https://org.awsapps.com/start)',
+      proRegionPlaceholder: 'AWS region (e.g. us-east-1)',
+      proSave: 'Save',
+      proSaving: 'Saving…',
+      proClear: 'Clear',
+      proSaved: 'IAM Identity Center settings saved.',
+      proCleared: 'IAM Identity Center settings cleared.',
+      proError: 'Failed to save Pro settings: {detail}',
       diagTitle: 'Health Diagnostics',
       diagDesc: 'Check kiro-cli version, sign-in state, v3 handshake latency, proxy settings, usage cache, and local session count. Output is sanitized for sharing.',
       runDiag: 'Run diagnostics',
@@ -100,10 +115,10 @@
       savingPath: 'Validating…',
       autoDetect: 'Auto-detect',
       guideTitle: 'Configuration & Features',
-      guide1: 'Multi-account & sign-in: add and switch isolated Kiro accounts (Google, GitHub, AWS Builder ID) under Settings → Model Providers → Amazon Kiro, or sign in via "kiro-cli login".',
-      guide2: 'Quota sync: queries Kiro credit balance locally without consuming credits, with 5-min active / 60-min idle caching, stale-while-revalidate preview, and persistent failure backoff.',
+      guide1: 'Multi-account & Pro sign-in: add and switch isolated Kiro accounts (Google, GitHub, AWS Builder ID, IAM Identity Center Pro) under Settings → Model Providers → Amazon Kiro.',
+      guide2: 'Quota sync & error recovery: zero-credit quota sync (5m active / 60m idle SWR cache) plus structured multi-locale error guidance, reset countdowns, and sanitized proxy reporting.',
       guide3: 'Context ring, /compact & steering: maps Kiro v3 live context usage, per-model windows (164K–1M), one-click /compact, todo checklists, and mid-turn steering to Cindy.',
-      guide4: 'Remote & guest sharing: supports both same-account remote workspaces and cross-account guest sharing with isolated home directories, MCP pre-warming, and session systemPrompt forwarding.',
+      guide4: 'Remote, guest & host-tools-only: supports same-account remote workspaces, cross-account guest isolation, host-tools-only app sessions, and Cindy contextSnapshot v1 + systemPrompt forwarding.',
       guide5: 'CLI updates: check for updates and run one-click in-place kiro-cli upgrades directly from this page.',
       setupLink: 'Kiro CLI documentation ↗',
       accountSignedOut: 'Not signed in (add an account in Model Providers or run "kiro-cli login")',
@@ -161,6 +176,16 @@
       engineDesc: '自动模式优先使用 Kiro v3 引擎，完整支持实时上下文环、/compact 压缩、轮次中转向和任务清单映射；仅在兼容旧行为时切至 v2。',
       engineSaved: '引擎模式已保存（{mode}），新会话立即生效。',
       engineError: '保存引擎模式失败：{detail}',
+      proAuthTitle: 'AWS IAM Identity Center（企业 Pro，可选）',
+      proAuthDesc: '在「模型供应商」添加企业 Pro 账号前，可先填写组织的 Start URL（或工作邮箱）与 AWS 区域；此处不保存任何密钥或令牌。',
+      proProviderPlaceholder: 'Start URL 或工作邮箱（如 https://org.awsapps.com/start）',
+      proRegionPlaceholder: 'AWS 区域（如 us-east-1）',
+      proSave: '保存',
+      proSaving: '保存中…',
+      proClear: '清空',
+      proSaved: '企业 IAM Identity Center 参数已保存。',
+      proCleared: '企业 IAM Identity Center 参数已清空。',
+      proError: '保存企业登录参数失败：{detail}',
       diagTitle: '一键健康诊断',
       diagDesc: '检测 kiro-cli 版本、登录态、v3 握手耗时、代理配置、余量缓存与本地会话数；报告已自动脱敏（不含邮箱、路径或密钥），可直接复制报障。',
       runDiag: '运行诊断',
@@ -177,10 +202,10 @@
       savingPath: '校验中…',
       autoDetect: '恢复自动检测',
       guideTitle: '配置与功能说明',
-      guide1: '多账号池与登录：可在「设置 → 模型供应商 → Amazon Kiro」添加多个目录隔离账号（Google / GitHub / AWS Builder ID），也可继续使用终端 kiro-cli login。',
-      guide2: '余量与节流：零消耗读取套餐与赠金信用点，内置活跃 5 分钟 / 空闲 60 分钟缓存、渐进式预览与持久化失败退避。',
+      guide1: '多账号池与企业 Pro 登录：可在「设置 → 模型供应商 → Amazon Kiro」添加多个目录隔离账号（Google / GitHub / AWS Builder ID / IAM Identity Center Pro）。',
+      guide2: '余量节流与错误自愈：零消耗同步信用点（活跃 5 分 / 空闲 60 分 SWR 缓存），支持限流重置时间解析、代理脱敏上报与多语言操作引导。',
       guide3: '上下文、压缩与转向：同步各模型上下文窗口（164K–1M）、实时占用环、一键 /compact、任务清单（plan）与 v3 轮次中并发转向。',
-      guide4: '远程调用与跨账号访客分享：支持同账号远程工作区与跨账号访客隔离（隐藏分享者技能与历史）、远程服务并发预热重放及会话级 systemPrompt 透传。',
+      guide4: '远程、访客与受限应用模式：支持同账号远程工作区、跨账号访客隔离、同账号本机应用工具限制模式（hostToolsOnly）以及 Cindy 会话上下文快照 v1。',
       guide5: '一键升级维护：可直接在本页检测 kiro-cli 新版本并原地升级，自动脱敏日志并回检版本。',
       setupLink: '查看 Kiro CLI 官方文档 ↗',
       accountSignedOut: '未登录（请在模型供应商添加账号或运行 kiro-cli login）',
@@ -238,6 +263,16 @@
       engineDesc: '自動では Kiro v3 を使用し、コンテキスト表示・/compact・実行中ステアリング・計画チェックリストに対応します。互換性が必要な場合のみ v2 を選択してください。',
       engineSaved: 'エンジン設定を保存しました（{mode}）。新しいセッションから適用されます。',
       engineError: 'エンジン設定の保存に失敗しました：{detail}',
+      proAuthTitle: 'AWS IAM Identity Center（Pro・任意）',
+      proAuthDesc: 'モデルプロバイダーで Pro アカウントを追加する前に、組織の Start URL（または業務メール）と AWS リージョンを設定できます。秘密情報は保存しません。',
+      proProviderPlaceholder: 'Start URL または業務メール（例: https://org.awsapps.com/start）',
+      proRegionPlaceholder: 'AWS リージョン（例: us-east-1）',
+      proSave: '保存',
+      proSaving: '保存中…',
+      proClear: 'クリア',
+      proSaved: 'IAM Identity Center 設定を保存しました。',
+      proCleared: 'IAM Identity Center 設定をクリアしました。',
+      proError: 'Pro 設定の保存に失敗しました：{detail}',
       diagTitle: 'ヘルス診断',
       diagDesc: 'kiro-cli バージョン、ログイン状態、v3 ハンドシェイク応答時間、プロキシ設定、キャッシュ、ローカルセッション数を診断します（個人情報・鍵は自動マスク済）。',
       runDiag: '診断を実行',
@@ -254,10 +289,10 @@
       savingPath: '検証中…',
       autoDetect: '自動検出に戻す',
       guideTitle: '設定と主な機能',
-      guide1: '複数アカウント管理：モデルプロバイダーから分離された Kiro アカウント（Google / GitHub / AWS Builder ID）を追加・切替できます。',
-      guide2: '残高同期：クレジットを消費せずにローカルで残高を取得（アクティブ 5 分 / 待機 60 分キャッシュ・永続バックオフ）。',
+      guide1: '複数アカウント・Pro ログイン：モデルプロバイダーから分離された Kiro アカウント（Google / GitHub / AWS Builder ID / IAM Identity Center Pro）を追加・切替できます。',
+      guide2: '残高同期・エラー復旧：クレジット非消費の SWR 残高同期に加え、リセット時刻解析、マスク済みプロキシ通知、多言語アクション案内に対応。',
       guide3: 'コンテキスト・/compact・ステアリング：v3 のリアルタイム使用量、164K–1M ウィンドウ、/compact、計画リスト、ターン中ステアリングに対応。',
-      guide4: 'リモートおよびゲスト共有：同一アカウントのリモート作業に加え、スキル・履歴を完全分離するゲスト共有、MCP 事前ウォームアップ、systemPrompt 転送に対応。',
+      guide4: 'リモート・ゲスト・アプリ制限：同一アカウントのリモート作業、ゲスト完全分離、hostToolsOnly アプリ制限モード、Cindy contextSnapshot v1 に対応。',
       guide5: 'ワンクリック更新：この画面から kiro-cli の更新確認とインプレース更新を実行できます。',
       setupLink: 'Kiro CLI 公式ドキュメント ↗',
       accountSignedOut: '未ログイン（モデルプロバイダーで追加するか kiro-cli login を実行）',
@@ -315,6 +350,16 @@
       engineDesc: '자동 모드는 Kiro v3 엔진으로 실시간 컨텍스트 링, /compact, 진행 중 스티어링, 작업 체크리스트를 지원합니다. 하위 호환이 필요할 때만 v2로 전환하세요.',
       engineSaved: '엔진 모드가 저장되었습니다 ({mode}). 새 세션부터 적용됩니다.',
       engineError: '엔진 모드 저장 실패: {detail}',
+      proAuthTitle: 'AWS IAM Identity Center (Pro, 선택)',
+      proAuthDesc: '모델 공급자에서 Pro 계정을 추가하기 전에 조직 Start URL(또는 업무 이메일)과 AWS 리전을 설정할 수 있습니다. 비밀 키는 저장되지 않습니다.',
+      proProviderPlaceholder: 'Start URL 또는 업무 이메일 (예: https://org.awsapps.com/start)',
+      proRegionPlaceholder: 'AWS 리전 (예: us-east-1)',
+      proSave: '저장',
+      proSaving: '저장 중…',
+      proClear: '지우기',
+      proSaved: 'IAM Identity Center 설정이 저장되었습니다.',
+      proCleared: 'IAM Identity Center 설정이 초기화되었습니다.',
+      proError: 'Pro 설정 저장 실패: {detail}',
       diagTitle: '상태 진단',
       diagDesc: 'kiro-cli 버전, 로그인 상태, v3 핸드셰이크 지연, 프록시 설정, 잔액 캐시 및 로컬 세션 수를 점검합니다 (민감 정보 자동 마스킹).',
       runDiag: '진단 실행',
@@ -331,10 +376,10 @@
       savingPath: '검증 중…',
       autoDetect: '자동 감지 복원',
       guideTitle: '구성 및 주요 기능',
-      guide1: '다중 계정 및 로그인: 모델 공급자에서 격리된 Kiro 계정(Google, GitHub, AWS Builder ID)을 추가하고 전환할 수 있습니다.',
-      guide2: '잔액 동기화: 크레딧 소모 없이 로컬에서 잔액을 조회하며 활성 5분 / 대기 60분 캐시와 지속 백오프를 지원합니다.',
+      guide1: '다중 계정 및 Pro 로그인: 모델 공급자에서 격리된 Kiro 계정(Google, GitHub, AWS Builder ID, IAM Identity Center Pro)을 추가하고 전환할 수 있습니다.',
+      guide2: '잔액 동기화 및 오류 복구: 크레딧 비소모 SWR 잔액 조회와 한도 초기화 시각 분석, 마스킹된 프록시 보고, 다국어 조치 안내를 제공합니다.',
       guide3: '컨텍스트 링, /compact 및 스티어링: v3 실시간 컨텍스트, 모델별 창(164K–1M), 원클릭 /compact, 계획 목록 및 턴 중 스티어링을 지원합니다.',
-      guide4: '원격 및 게스트 공유: 동일 계정 원격 작업과 개인 스킬·기록을 완전 격리하는 게스트 공유, MCP 사전 워밍업 및 systemPrompt 전달을 지원합니다.',
+      guide4: '원격·게스트·앱 도구 제한: 동일 계정 원격 작업, 게스트 완전 격리, hostToolsOnly 앱 제한 모드 및 Cindy contextSnapshot v1을 지원합니다.',
       guide5: '원클릭 업데이트: 이 화면에서 kiro-cli 업데이트 확인과 제자리 업그레이드를 바로 실행할 수 있습니다.',
       setupLink: 'Kiro CLI 공식 문서 ↗',
       accountSignedOut: '로그인 안 됨 (모델 공급자에서 추가하거나 kiro-cli login 실행)',
@@ -425,6 +470,11 @@
     $('t-engine-title').textContent = t('engineTitle');
     $('btn-engine-auto').textContent = t('engineAuto');
     $('t-engine-desc').textContent = t('engineDesc');
+    $('t-pro-auth-title').textContent = t('proAuthTitle');
+    $('t-pro-auth-desc').textContent = t('proAuthDesc');
+    $('input-pro-provider').placeholder = t('proProviderPlaceholder');
+    $('input-pro-region').placeholder = t('proRegionPlaceholder');
+    $('btn-clear-pro-auth').textContent = t('proClear');
     $('t-custom-path-title').textContent = t('customPathTitle');
     $('t-custom-path-desc').textContent = t('customPathDesc');
     $('input-path').placeholder = t('pathPlaceholder');
@@ -471,6 +521,10 @@
     $('btn-engine-auto').disabled = busyEngine || !channel;
     $('btn-engine-v3').disabled = busyEngine || !channel;
     $('btn-engine-v2').disabled = busyEngine || !channel;
+
+    $('btn-save-pro-auth').disabled = busyProAuth || !channel;
+    $('btn-save-pro-auth').textContent = busyProAuth ? t('proSaving') : t('proSave');
+    $('btn-clear-pro-auth').disabled = busyProAuth || !channel;
 
     $('btn-run-diag').disabled = busyDiag || cliActive || !channel;
     $('btn-run-diag').textContent = busyDiag ? t('runningDiag') : t('runDiag');
@@ -706,6 +760,11 @@
       renderCliState();
     }
     renderEngineMode(det.engineMode || 'auto');
+    if (!proAuthHydrated && det.proAuth && typeof det.proAuth === 'object') {
+      proAuthHydrated = true;
+      $('input-pro-provider').value = det.proAuth.identityProvider || '';
+      $('input-pro-region').value = det.proAuth.region || '';
+    }
 
     if (det.available && acct.signedIn) {
       badge.className = 'badge ok';
@@ -893,6 +952,39 @@
     }, 20000);
   }
 
+  function requestProAuth(identityProvider, region) {
+    if (!channel) return;
+    clearTimerPair(proAuthRetryTimer, proAuthTimeoutTimer);
+    proAuthRetryTimer = null;
+    proAuthTimeoutTimer = null;
+    busyProAuth = true;
+    activeProAuthReqId = makeReqId();
+    setFeedback('pro-auth-feedback', '', '');
+    renderButtons();
+
+    var payload = {
+      type: 'pro-auth-request',
+      reqId: activeProAuthReqId,
+      identityProvider: identityProvider || '',
+      region: region || '',
+    };
+    var send = function () {
+      fetch('/wake').catch(function () {});
+      channel.postMessage(payload);
+    };
+    send();
+    proAuthRetryTimer = setInterval(send, 600);
+    proAuthTimeoutTimer = setTimeout(function () {
+      clearTimerPair(proAuthRetryTimer, proAuthTimeoutTimer);
+      proAuthRetryTimer = null;
+      proAuthTimeoutTimer = null;
+      busyProAuth = false;
+      activeProAuthReqId = null;
+      renderButtons();
+      setFeedback('pro-auth-feedback', t('timeoutErr'), 'err');
+    }, 20000);
+  }
+
   function requestDiagnostics() {
     if (!channel) return;
     clearTimerPair(diagRetryTimer, diagTimeoutTimer);
@@ -1073,6 +1165,35 @@
         return;
       }
 
+      if (data.type === 'pro-auth-ack' && data.reqId === activeProAuthReqId) {
+        clearInterval(proAuthRetryTimer);
+        proAuthRetryTimer = null;
+        return;
+      }
+
+      if (data.type === 'pro-auth-result' && data.reqId === activeProAuthReqId) {
+        clearTimerPair(proAuthRetryTimer, proAuthTimeoutTimer);
+        proAuthRetryTimer = null;
+        proAuthTimeoutTimer = null;
+        busyProAuth = false;
+        activeProAuthReqId = null;
+        if (data.snapshot) {
+          latestSnapshot = data.snapshot;
+          renderSnapshot();
+        }
+        if (data.result && data.result.ok) {
+          var saved = data.result.proAuth || {};
+          $('input-pro-provider').value = saved.identityProvider || '';
+          $('input-pro-region').value = saved.region || '';
+          var cleared = !saved.identityProvider && !saved.region;
+          setFeedback('pro-auth-feedback', cleared ? t('proCleared') : t('proSaved'), 'ok');
+        } else {
+          setFeedback('pro-auth-feedback', t('proError', { detail: (data.result && data.result.detail) || 'error' }), 'err');
+        }
+        renderButtons();
+        return;
+      }
+
       if (data.type === 'cli-maintenance-ack' && data.reqId === activeCliReqId) {
         clearInterval(cliRetryTimer);
         cliRetryTimer = null;
@@ -1136,6 +1257,16 @@
   $('btn-engine-auto').addEventListener('click', function () { requestEngineMode('auto'); });
   $('btn-engine-v3').addEventListener('click', function () { requestEngineMode('v3'); });
   $('btn-engine-v2').addEventListener('click', function () { requestEngineMode('v2'); });
+
+  $('btn-save-pro-auth').addEventListener('click', function () {
+    requestProAuth(
+      String($('input-pro-provider').value || '').trim(),
+      String($('input-pro-region').value || '').trim(),
+    );
+  });
+  $('btn-clear-pro-auth').addEventListener('click', function () {
+    requestProAuth('', '');
+  });
 
   $('btn-run-diag').addEventListener('click', function () { requestDiagnostics(); });
   $('btn-copy-diag').addEventListener('click', async function () {

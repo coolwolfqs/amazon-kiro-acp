@@ -321,6 +321,18 @@
     </section>
 
     <section class="card">
+      <div class="title" id="t-pro-auth-title">AWS IAM Identity Center (Pro, Optional)</div>
+      <p class="muted" id="t-pro-auth-desc">Configure your organization start URL or work email and AWS region before adding a Pro account in Model Providers. No secrets are stored here.</p>
+      <div class="actions">
+        <input id="input-pro-provider" type="text" placeholder="Start URL or work email (e.g. https://org.awsapps.com/start)" autocomplete="off" spellcheck="false">
+        <input id="input-pro-region" type="text" placeholder="AWS region (e.g. us-east-1)" autocomplete="off" spellcheck="false" style="max-width: 170px;">
+        <button id="btn-save-pro-auth" type="button">Save</button>
+        <button id="btn-clear-pro-auth" type="button">Clear</button>
+      </div>
+      <p class="feedback" id="pro-auth-feedback" hidden></p>
+    </section>
+
+    <section class="card">
       <div class="title" id="t-custom-path-title">Custom kiro-cli Path (Optional)</div>
       <p class="muted" id="t-custom-path-desc">Leave blank for automatic detection (PATH, ~/.local/bin, Homebrew, Scoop, WinGet). Specify an absolute path if kiro-cli is installed elsewhere.</p>
       <div class="actions">

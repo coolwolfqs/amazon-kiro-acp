@@ -34,12 +34,14 @@ const {
   readEngineMode,
   readLastActiveAt,
   readModelCatalogCache,
+  readProAuthConfig,
   readUsageCache,
   readUsageRetryState,
   resolveKiroChoice,
   runKiroCommand,
   saveCustomPath,
   saveEngineMode,
+  saveProAuthConfig,
   spawnKiro,
   verifyKiroExecutable,
   writeModelCatalogCache,
@@ -377,6 +379,7 @@ async function detectKiro(options = {}) {
       chosen: choice.chosen,
       version,
       engineMode: readEngineMode(),
+      proAuth: readProAuthConfig(),
       account: {
         ...account,
         plan: cachedPlan,
@@ -1085,6 +1088,11 @@ async function handleDiagnostics() {
       ok: true,
       summary: `os=${process.platform}/${process.arch}, node=${process.version}, proxy=${Object.keys(proxyVars).length > 0 ? Object.entries(proxyVars).map(([k, v]) => `${k}=${v}`).join(',') : 'none'}, localSessions=${localSessionsCount === null ? 'n/a' : localSessionsCount}`,
     },
+    {
+      id: 'protocol',
+      ok: true,
+      summary: `contextSnapshot=v1(remote/guest), hostToolsOnly=supported, permissionGate=unsupported(kiro-cli-auto-reads), proIdc=${readProAuthConfig().identityProvider ? 'configured' : 'default'}`,
+    },
   ];
 
   const summaryLines = [
@@ -1158,6 +1166,14 @@ async function handleSetEngineMode(params) {
   return saveEngineMode(mode);
 }
 
+async function handleSetProAuth(params) {
+  const p = params && typeof params === 'object' ? params : {};
+  return saveProAuthConfig({
+    identityProvider: typeof p.identityProvider === 'string' ? p.identityProvider : '',
+    region: typeof p.region === 'string' ? p.region : '',
+  });
+}
+
 async function handleAccountStatus(params) {
   const scope = resolveAccountScope(params, { mustExist: true });
   if (!scope.ok) {
@@ -1196,7 +1212,7 @@ async function handleAccountLogin(params) {
   if (!choice.path) {
     return { ok: false, error: 'failed', message: 'kiro-cli is not installed.' };
   }
-  const loginArgs = getLoginMethodArgs(params && params.methodId);
+  const loginArgs = getLoginMethodArgs(params && params.methodId, readProAuthConfig());
   if (!loginArgs) {
     return { ok: false, error: 'unsupported', message: `Unsupported login method: ${params && params.methodId}` };
   }
@@ -1356,6 +1372,8 @@ async function dispatch(method, params, request) {
       return handleClearPath();
     case 'setEngineMode':
       return handleSetEngineMode(params);
+    case 'setProAuth':
+      return handleSetProAuth(params);
     case 'accountStatus':
       return handleAccountStatus(params);
     case 'accountLogin':

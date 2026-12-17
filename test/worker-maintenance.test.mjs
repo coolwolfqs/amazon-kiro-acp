@@ -155,10 +155,11 @@ test('worker.cjs supports setEngineMode, cliMaintenance, diagnostics, probe clea
   assert.deepEqual(m2.result.models[0].efforts, ['low', 'high']);
   assert.deepEqual(m2.result.modes, ['default', 'plan']);
 
-  // One-click diagnostics must succeed, measure v3 init latency, and redact email + proxy password!
+  // One-click diagnostics must succeed, measure v3 init latency, report protocol readiness, and redact email + proxy password!
   const diag = await call(7, 'diagnostics', {});
   assert.equal(diag.result.ok, true);
-  assert.equal(diag.result.checks.length, 5);
+  assert.equal(diag.result.checks.length, 6);
+  assert.ok(diag.result.checks.some((c) => c.id === 'protocol' && c.summary.includes('contextSnapshot=v1') && c.summary.includes('hostToolsOnly=supported')));
   assert.doesNotMatch(diag.result.summaryText, /secret-user@example\.test/);
   assert.doesNotMatch(diag.result.summaryText, /pass123/);
   assert.match(diag.result.summaryText, /http:\/\/proxy\.local:7890/);

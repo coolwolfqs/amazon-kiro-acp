@@ -24,16 +24,28 @@ const LOGIN_METHODS = Object.freeze([
   { id: 'kiro-google', cliArgs: ['login', '--social', 'google'] },
   { id: 'kiro-github', cliArgs: ['login', '--social', 'github'] },
   { id: 'kiro-builder-id', cliArgs: ['login', '--license', 'free', '--use-device-flow'] },
+  { id: 'kiro-iam-idc', cliArgs: ['login', '--license', 'pro', '--use-device-flow'] },
 ]);
 
-function getLoginMethodArgs(methodId) {
+function getLoginMethodArgs(methodId, proConfig = null) {
   const normalized = typeof methodId === 'string' ? methodId.trim().toLowerCase() : '';
   if (!normalized || normalized === 'oauth-personal' || normalized === 'kiro-google') {
     return ['login', '--social', 'google'];
   }
   const found = LOGIN_METHODS.find((m) => m.id === normalized);
-  if (found) return found.cliArgs.slice();
-  return null;
+  if (!found) return null;
+  const args = found.cliArgs.slice();
+  if (found.id === 'kiro-iam-idc' && proConfig && typeof proConfig === 'object') {
+    const provider = typeof proConfig.identityProvider === 'string' ? proConfig.identityProvider.trim() : '';
+    const region = typeof proConfig.region === 'string' ? proConfig.region.trim() : '';
+    if (provider && !provider.startsWith('-') && !/[\0\r\n\s]/.test(provider)) {
+      args.push('--identity-provider', provider);
+    }
+    if (region && /^[a-z]{2}(?:-[a-z]+)+-\d{1,2}$/.test(region)) {
+      args.push('--region', region);
+    }
+  }
+  return args;
 }
 
 function validateAccountDir(rawDir, { mustExist = false } = {}) {
@@ -270,7 +282,105 @@ function buildGuestHomeSandbox(sandboxRoot, accountDir) {
     }
   };
 
-  return { guestHome, env, detachLinks };
+  return { guestHome, env, detachLinks, linkedPaths };
+}
+
+const SAFE_SESSION_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
+
+/**
+ * Bind a host-tools-only `storageDirectory` (§4.6.4.1) into an isolated guest-home sandbox.
+ *
+ * All Kiro session history (`sessions/` and `session-index/`) and the deterministic
+ * restricted agent workspace (`workspace/.kiro/agents/cindy-remote.json`) live strictly
+ * inside `storageDirectory`. Symlinks placed in `guestHome/.kiro/` are appended to
+ * `linkedPaths` so `safeRemoveSandboxDir` unlinks them BEFORE removing the temp sandbox
+ * without ever deleting the host's `storageDirectory`.
+ */
+function bindHostToolsStorageToSandbox(guestHome, rawStorageDir, linkedPaths = []) {
+  const check = validateAccountDir(rawStorageDir, { mustExist: false });
+  if (!check.ok) {
+    return { ok: false, error: check.error };
+  }
+  const resolvedStorageDir = check.dir;
+  try {
+    const sessionsDir = path.join(resolvedStorageDir, 'sessions');
+    const sessionIndexDir = path.join(resolvedStorageDir, 'session-index');
+    const workspaceDir = path.join(resolvedStorageDir, 'workspace');
+    const agentsDir = path.join(workspaceDir, '.kiro', 'agents');
+    for (const d of [sessionsDir, sessionIndexDir, workspaceDir, agentsDir]) {
+      fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+    }
+
+    const kiroDir = path.join(guestHome, '.kiro');
+    fs.mkdirSync(kiroDir, { recursive: true, mode: 0o700 });
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+
+    const bindOne = (linkName, targetDir) => {
+      const linkPath = path.join(kiroDir, linkName);
+      try {
+        const st = fs.lstatSync(linkPath);
+        if (st.isSymbolicLink()) {
+          const existingTarget = fs.readlinkSync(linkPath);
+          if (path.resolve(path.dirname(linkPath), existingTarget) === targetDir) {
+            if (!linkedPaths.includes(linkPath)) linkedPaths.push(linkPath);
+            return;
+          }
+          fs.unlinkSync(linkPath);
+        } else if (st.isDirectory()) {
+          fs.rmSync(linkPath, { recursive: true, force: true });
+        } else {
+          fs.unlinkSync(linkPath);
+        }
+      } catch {
+        // Does not exist yet.
+      }
+      fs.symlinkSync(targetDir, linkPath, linkType);
+      if (!linkedPaths.includes(linkPath)) linkedPaths.push(linkPath);
+    };
+
+    bindOne('sessions', sessionsDir);
+    bindOne('session-index', sessionIndexDir);
+
+    return {
+      ok: true,
+      resolvedStorageDir,
+      sessionsDir,
+      workspaceDir,
+      agentsDir,
+    };
+  } catch (error) {
+    return { ok: false, error: String(error && error.message ? error.message : error) };
+  }
+}
+
+/**
+ * Verify that `sessionId` exists inside `storageDirectory/sessions` (preventing
+ * `kiro-cli` from silently creating or loading a session outside the app storage dir).
+ */
+function hasStoredSessionInDir(storageDir, sessionId) {
+  if (typeof storageDir !== 'string' || !storageDir.trim()) return false;
+  if (typeof sessionId !== 'string' || !SAFE_SESSION_ID_RE.test(sessionId) || sessionId === '.' || sessionId === '..') {
+    return false;
+  }
+  const sessionsRoot = path.join(storageDir, 'sessions');
+  try {
+    if (!fs.existsSync(sessionsRoot)) return false;
+    const direct = path.join(sessionsRoot, sessionId, 'session.json');
+    if (fs.existsSync(direct) && fs.statSync(direct).isFile()) return true;
+    const entries = fs.readdirSync(sessionsRoot, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      const nested = path.join(sessionsRoot, entry.name, sessionId, 'session.json');
+      try {
+        if (fs.existsSync(nested) && fs.statSync(nested).isFile()) return true;
+      } catch {
+        // Continue scanning.
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -280,17 +390,23 @@ function safeRemoveSandboxDir(sandboxRoot, detachFn) {
   if (typeof detachFn === 'function') {
     try { detachFn(); } catch { /* ignore */ }
   }
-  // Defense-in-depth: also check known guest-home auth link paths before rmSync.
+  // Defense-in-depth: detach known guest-home auth & host-tools storage links before rmSync.
   const guestHome = path.join(sandboxRoot, 'guest-home');
   const guestData = path.join(sandboxRoot, 'guest-data');
-  const candidateLink = getKiroAuthDataDirForHome(guestHome, guestData);
-  try {
-    const stat = fs.lstatSync(candidateLink);
-    if (stat.isSymbolicLink()) {
-      fs.unlinkSync(candidateLink);
+  const candidateLinks = [
+    getKiroAuthDataDirForHome(guestHome, guestData),
+    path.join(guestHome, '.kiro', 'sessions'),
+    path.join(guestHome, '.kiro', 'session-index'),
+  ];
+  for (const candidateLink of candidateLinks) {
+    try {
+      const stat = fs.lstatSync(candidateLink);
+      if (stat.isSymbolicLink()) {
+        fs.unlinkSync(candidateLink);
+      }
+    } catch {
+      // Not present.
     }
-  } catch {
-    // Not present.
   }
   try {
     fs.rmSync(sandboxRoot, { recursive: true, force: true });
@@ -303,6 +419,7 @@ module.exports = {
   ACCOUNT_DIR_EXIT_CODE,
   LOGIN_METHODS,
   UNVERIFIED_MARKER_NAME,
+  bindHostToolsStorageToSandbox,
   buildAccountEnv,
   buildGuestHomeSandbox,
   clearIsolationUnverified,
@@ -313,6 +430,7 @@ module.exports = {
   getLoginMethodArgs,
   getUnverifiedMarkerPath,
   hasIsolatedAuthStore,
+  hasStoredSessionInDir,
   hasVerifiedIsolatedSignIn,
   isIsolationUnverified,
   markIsolationUnverified,

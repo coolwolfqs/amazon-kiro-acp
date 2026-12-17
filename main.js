@@ -56,6 +56,7 @@
       'acct-google': 'Google (Kiro)',
       'acct-github': 'GitHub (Kiro)',
       'acct-builder-id': 'AWS Builder ID',
+      'acct-iam-idc': 'AWS IAM Identity Center (Pro)',
     },
     'zh-CN': {
       'not-installed': '请先从 https://kiro.dev/cli/ 安装 kiro-cli，并在终端运行 kiro-cli login 登录。',
@@ -65,6 +66,7 @@
       'acct-google': 'Google 账号（Kiro）',
       'acct-github': 'GitHub 账号（Kiro）',
       'acct-builder-id': 'AWS Builder ID（设备码）',
+      'acct-iam-idc': 'AWS IAM Identity Center（企业 Pro）',
     },
     'ja': {
       'not-installed': 'https://kiro.dev/cli/ から kiro-cli をインストールし、ターミナルで kiro-cli login を実行してください。',
@@ -74,6 +76,7 @@
       'acct-google': 'Google アカウント (Kiro)',
       'acct-github': 'GitHub アカウント (Kiro)',
       'acct-builder-id': 'AWS Builder ID (デバイスコード)',
+      'acct-iam-idc': 'AWS IAM Identity Center (Pro)',
     },
     'ko': {
       'not-installed': 'https://kiro.dev/cli/ 에서 kiro-cli를 설치하고 터미널에서 kiro-cli login을 실행하세요.',
@@ -83,6 +86,7 @@
       'acct-google': 'Google 계정 (Kiro)',
       'acct-github': 'GitHub 계정 (Kiro)',
       'acct-builder-id': 'AWS Builder ID (디바이스 코드)',
+      'acct-iam-idc': 'AWS IAM Identity Center (Pro)',
     },
   };
 
@@ -103,6 +107,7 @@
       { id: 'kiro-google', label: table['acct-google'] || 'Google (Kiro)', kind: 'browser' },
       { id: 'kiro-github', label: table['acct-github'] || 'GitHub (Kiro)', kind: 'browser' },
       { id: 'kiro-builder-id', label: table['acct-builder-id'] || 'AWS Builder ID', kind: 'browser' },
+      { id: 'kiro-iam-idc', label: table['acct-iam-idc'] || 'AWS IAM Identity Center (Pro)', kind: 'browser' },
     ];
   }
 
@@ -286,6 +291,7 @@
         reportsUsage: true,
         remoteWorkspace: true,
         guestWorkspace: true,
+        hostToolsOnly: true,
         accounts: { methods: localizedAccountMethods() },
         modes: lastModes,
         defaultMode: lastDefaultMode,
@@ -510,6 +516,27 @@
     return { result: result, snapshot: snapshot };
   }
 
+  async function handleProAuthRequest(identityProvider, region) {
+    var result;
+    try {
+      var response = await cindy.node.request({
+        method: 'setProAuth',
+        params: {
+          identityProvider: typeof identityProvider === 'string' ? identityProvider : '',
+          region: typeof region === 'string' ? region : '',
+        },
+        timeoutMs: DETECT_TIMEOUT_MS,
+      });
+      result = (response && response.ok && response.result)
+        ? response.result
+        : { ok: false, error: 'worker-error', detail: (response && response.message) || 'Worker error' };
+    } catch (error) {
+      result = { ok: false, error: 'worker-error', detail: String(error && error.message ? error.message : error) };
+    }
+    var snapshot = result && result.ok ? await runDetect() : buildSnapshot();
+    return { result: result, snapshot: snapshot };
+  }
+
   async function handleDiagnosticsRequest() {
     if (inflightDiagnostics) return inflightDiagnostics;
     inflightDiagnostics = (async function () {
@@ -660,6 +687,21 @@
         handleEngineModeRequest(data.engineMode).then(function (outcome) {
           channel.postMessage({
             type: 'engine-mode-result',
+            reqId: data.reqId,
+            result: outcome.result,
+            snapshot: outcome.snapshot,
+          });
+          broadcastSnapshot();
+        });
+        return;
+      }
+
+      if (data.type === 'pro-auth-request') {
+        channel.postMessage({ type: 'pro-auth-ack', reqId: data.reqId });
+        if (!rememberRequest(data.reqId)) return;
+        handleProAuthRequest(data.identityProvider, data.region).then(function (outcome) {
+          channel.postMessage({
+            type: 'pro-auth-result',
             reqId: data.reqId,
             result: outcome.result,
             snapshot: outcome.snapshot,

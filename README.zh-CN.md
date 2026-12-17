@@ -2,25 +2,25 @@
 
 通过 Agent Client Protocol（ACP）将本机安装的 Amazon Kiro 命令行工具（`kiro-cli`）接入 Cindy，作为独立模型供应商与任务执行引擎使用。
 
-## 核心能力（v2.0.0）
+## 核心能力（v2.2.0）
 
-- **独立供应商与多账号池**：支持在「设置 → 模型供应商 → Amazon Kiro」添加和管理多个目录隔离账号（Google、GitHub、AWS Builder ID 设备码登录）。每个账号通过 `--cindy-account-dir` 严格隔离凭据、配置与历史，并在登录前后执行空目录隔离校验（异常直接以退出码 `77` 退出，绝不静默回落默认账号）。
-- **远程工作区与跨账号访客隔离**：
+- **独立供应商、多账号池与企业 Pro 登录**：支持在「设置 → 模型供应商 → Amazon Kiro」添加和管理多个目录隔离账号（Google、GitHub、AWS Builder ID 设备码、AWS IAM Identity Center Pro 企业登录，可在插件设置页预配 Start URL 与 AWS 区域）。每个账号通过 `--cindy-account-dir` 严格隔离凭据、配置与历史，并在登录前后执行空目录隔离校验（异常直接以退出码 `77` 退出，绝不静默回落默认账号）。
+- **远程工作区、跨账号访客隔离与同账号本机应用限制模式**：
   - `--cindy-remote-workspace`：在独立临时沙箱中锁定 `cindy-remote` 代理，彻底禁用 Kiro 自带读写与终端工具，仅允许调用当前会话挂载的 Cindy MCP 工具。
   - `--cindy-guest-workspace`：额外构造隔离访客主目录，仅链接当前活跃账号凭据库，完全隐藏分享者的个人技能、自定义代理、配置与会话历史，并禁用 `session/list`（返回 `-32601`）。
-  - **远程 MCP 并发预热与零解析流式代理**：建会话阶段并发预热远程 HTTP MCP 服务并由环回代理瞬时重放握手，自动化解工具重名冲突；普通 `tools/call` 响应采用零解析直通流式转发，消除大载荷内存与耗时开销。
-  - **会话级 `systemPrompt` 透传**：按规范校验（`mode: "append"`、不超过 `32 KiB`）并转义 `@[` 规则展开后注入隔离代理指令。
+  - `--cindy-host-tools-only`（`hostToolsOnly: true`）：强制单 HTTP MCP 服务接入，将会话历史严格绑定在 `_meta.cindy.storageDirectory`（拒绝恢复目录外会话），以 `mcp:<server>:<tool>` 规范标识应用工具，并在隔离生效后返回 `_meta.cindy.hostToolsOnly: true` 确认。
+  - **Cindy 会话上下文快照 v1 与 `systemPrompt` 透传**：按 `§4.6.4.4` 协商 `_meta.cindy.contextSnapshot`（`version: 1`、`<= 32 KiB`），支持幂等安装与 `{ snapshotId }` 回执，以及 `systemPrompt` 降级与 `@[` 规则展开转义。
+  - **远程 MCP 并发预热与零解析流式代理**：支持 HTTP/SSE 远程服务冲突代理与动态内置工具表采集，会话关闭自动释放路由，普通 `tools/call` 采用零解析直通流式转发。
+- **结构化错误自愈与前瞻协议韧性**：
+  - 完整上报 `error.data._meta.cindy`：`usage-limit` 附带 `resetsAt` 重置时间戳与 `model`、`network-error` 附带脱敏 `proxy`、新增四语 `action-required` 一键跳转插件设置、识别仅吐告警文本却 `end_turn` 的伪成功轮次、`auth-required` 自动联动失效本地账号缓存，并针对 `session/load`/`session/resume` 做好旧版 Cindy 兼容保护。
+  - `session/new` 模型目录超时自动从缓存目录兜底生成 `model` 配置项；本机启动使用独立空工作目录避免共用 `TMPDIR`；完整无损透传 `subagents`、`elicitation/create`、`plan` 与未知 `_meta` 扩展字段。
 - **Kiro v3 完整原生体验**：
-  - 默认自动优先启用 `v3` 引擎（设置页支持 `自动 / v3 / v2` 一键切换），自动应答 `_kiro/terminal/shell_type`。
-  - 实时同步各模型上下文窗口（`164K–1M`）、每轮上下文占用环与一键 `/compact` 压缩。
-  - 经真机实测验证的 `v3` 轮次中并发转向（`_session/steering`），仅在 `v3` 引擎下声明。
-  - 自动将 `todo_list` / `todo` 映射为 Cindy 任务进度清单（`plan`），并自动校验放行关联 Git 工作树目录。
+  - 默认自动优先启用 `v3` 引擎（设置页支持 `自动 / v3 / v2` 一键切换），自动应答 `_kiro/terminal/shell_type`；探测完成后通过 `_kiro/session/delete` 零垃圾回收临时会话。
+  - 实时同步各模型上下文窗口（`164K–1M`）、每轮上下文占用环、步级 `requestUsage`、模型回退记录与一键 `/compact` 压缩（`compacted: true`）。
+  - 经真机实测验证的 `v3` 轮次中并发转向（`_session/steering`）、`todo_list` → `plan` 清单映射与关联 Git 工作树目录校验放行。
   - 流式漏标 XML 过滤器（完整保护多反引号与 `~~~` 代码块）+ 单次自动纠偏 + 带抖动和 `Retry-After` 感知的瞬时错误重试。
-- **性能与配额节流**：
-  - `--version` 与 `whoami` 并行探测、在途请求合并、活跃 5 分钟 / 空闲 60 分钟缓存、渐进式用量预览、异步独立活跃时间戳文件（消除并发写覆盖竞争）以及跨进程持久化指数退避。
-- **一键升级与全平台四语言支持**：
-  - 在设置页直接检查 `kiro-cli` 更新并原地升级（自动脱敏日志并回检版本）。
-  - 加固 Windows `.cmd`/`.bat` 白名单安全启动与整树进程清理，扩充 macOS / Windows / Linux 常见安装路径发现，内置完整中/英/日/韩四语言界面。
+- **性能节流、一键诊断与三平台 CI**：
+  - 并行探测、活跃 5 分钟 / 空闲 60 分钟 SWR 缓存与渐进预览、设置页一键脱敏健康诊断（含 Cindy 协议就绪度）、一键原地升级 `kiro-cli`，并接入 macOS / Linux / Windows 三平台 GitHub Actions CI。
 
 ## 快速开始
 

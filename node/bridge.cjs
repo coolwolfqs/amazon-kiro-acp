@@ -43,7 +43,11 @@ const DEFAULT_RETRY_DELAYS_MS = Object.freeze([1500, 3000]);
 const MAX_RETRY_AFTER_MS = 15000;
 const MAX_TRACKED_SESSIONS = 64;
 const MAX_SYSTEM_PROMPT_BYTES = 32 * 1024;
+const MAX_CONTEXT_SNAPSHOT_BYTES = 32 * 1024;
 const MAX_IMAGE_PROMPT_BYTES = 12 * 1024 * 1024;
+const MAX_VISIBLE_SAMPLE_CHARS = 2048;
+const MAX_PSEUDO_ERROR_TEXT_CHARS = 400;
+const MAX_RESET_HORIZON_MS = 35 * 24 * 60 * 60 * 1000;
 const MAX_WORKTREE_DEPTH = 32;
 const DEFAULT_CONTEXT_WINDOW_FALLBACK = 200000;
 const BUILTIN_CONTEXT_WINDOWS = Object.freeze({
@@ -389,6 +393,141 @@ function parseClientSystemPrompt(raw) {
 }
 
 /**
+ * Validate Cindy's optional `_meta.cindy.contextSnapshot` (version 1) payload.
+ * Per Cindy §4.6.4.4, unknown versions or oversized payloads MUST gracefully
+ * fall back to the legacy prompt flow rather than rejecting the session.
+ */
+function parseClientContextSnapshot(raw, maxBytes = MAX_CONTEXT_SNAPSHOT_BYTES) {
+  if (raw === undefined || raw === null) return { status: 'none' };
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    return { status: 'fallback', reason: 'not-an-object' };
+  }
+  if (raw.version !== 1) {
+    return { status: 'fallback', reason: 'unsupported-version' };
+  }
+  const snapshotId = typeof raw.snapshotId === 'string' ? raw.snapshotId.trim() : '';
+  if (!snapshotId) {
+    return { status: 'fallback', reason: 'missing-snapshot-id' };
+  }
+  if (typeof raw.text !== 'string') {
+    return { status: 'fallback', reason: 'invalid-text' };
+  }
+  const trimmed = raw.text.trim();
+  if (!trimmed) {
+    return { status: 'fallback', reason: 'empty-text' };
+  }
+  const limit = typeof maxBytes === 'number' && maxBytes > 0 ? maxBytes : MAX_CONTEXT_SNAPSHOT_BYTES;
+  if (Buffer.byteLength(raw.text, 'utf8') > limit) {
+    return { status: 'fallback', reason: 'exceeds-max-bytes' };
+  }
+  return {
+    status: 'ok',
+    snapshotId,
+    text: escapeRuleExpansion(trimmed),
+  };
+}
+
+function stripCindySessionMeta(params, { stripContextSnapshot = false, stripHostToolsOnly = false } = {}) {
+  if (!params || typeof params !== 'object') return params;
+  const meta = asRecord(params._meta);
+  const cindyMeta = asRecord(meta.cindy);
+  let changed = false;
+  const nextCindy = { ...cindyMeta };
+  if (stripContextSnapshot && Object.prototype.hasOwnProperty.call(nextCindy, 'contextSnapshot')) {
+    delete nextCindy.contextSnapshot;
+    changed = true;
+  }
+  if (stripHostToolsOnly) {
+    if (Object.prototype.hasOwnProperty.call(nextCindy, 'hostToolsOnly')) {
+      delete nextCindy.hostToolsOnly;
+      changed = true;
+    }
+    if (Object.prototype.hasOwnProperty.call(nextCindy, 'storageDirectory')) {
+      delete nextCindy.storageDirectory;
+      changed = true;
+    }
+  }
+  if (!changed) return params;
+  const nextMeta = { ...meta };
+  if (Object.keys(nextCindy).length > 0) {
+    nextMeta.cindy = nextCindy;
+  } else {
+    delete nextMeta.cindy;
+  }
+  const nextParams = { ...params };
+  if (Object.keys(nextMeta).length > 0) {
+    nextParams._meta = nextMeta;
+  } else {
+    delete nextParams._meta;
+  }
+  return nextParams;
+}
+
+function applySessionResultCindyMeta(response, { contextSnapshotId = null, hostToolsOnlyAck = false } = {}) {
+  if (!response || !response.result || typeof response.result !== 'object') return response;
+  if (!contextSnapshotId && !hostToolsOnlyAck) return response;
+  const existingMeta = asRecord(response.result._meta);
+  const existingCindy = asRecord(existingMeta.cindy);
+  const nextCindy = {
+    ...existingCindy,
+    ...(contextSnapshotId ? { contextSnapshot: { snapshotId: contextSnapshotId } } : {}),
+    ...(hostToolsOnlyAck ? { hostToolsOnly: true } : {}),
+  };
+  return {
+    ...response,
+    result: {
+      ...response.result,
+      _meta: {
+        ...existingMeta,
+        cindy: nextCindy,
+      },
+    },
+  };
+}
+
+function isHttpMcpServerConfig(srv) {
+  if (!srv || typeof srv !== 'object') return false;
+  const name = typeof srv.name === 'string' ? srv.name.trim() : '';
+  if (!name) return false;
+  const url = typeof srv.url === 'string' ? srv.url.trim() : '';
+  if (!/^https?:\/\//i.test(url)) return false;
+  const type = typeof srv.type === 'string' ? srv.type.trim().toLowerCase() : '';
+  if (type && type !== 'http' && type !== 'streamable-http' && type !== 'streamable_http') {
+    return false;
+  }
+  return true;
+}
+
+function buildFallbackModelConfigOption(fallbackModels, defaultModelId) {
+  if (!Array.isArray(fallbackModels) || fallbackModels.length === 0) return null;
+  const seen = new Set();
+  const options = [];
+  for (const item of fallbackModels) {
+    const id = typeof item === 'string'
+      ? item.trim()
+      : (item && typeof item.id === 'string' ? item.id.trim() : '');
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const name = item && typeof item === 'object' && typeof item.name === 'string' && item.name.trim()
+      ? item.name.trim()
+      : id;
+    options.push({ value: id, name });
+  }
+  if (options.length === 0) return null;
+  const currentValue = (typeof defaultModelId === 'string' && seen.has(defaultModelId.trim()))
+    ? defaultModelId.trim()
+    : (seen.has('auto') ? 'auto' : options[0].value);
+  return {
+    type: 'select',
+    id: 'model',
+    name: 'Model',
+    category: 'model',
+    currentValue,
+    options,
+  };
+}
+
+/**
  * Resolve verified common `.git` directories for linked Git worktrees so
  * sandboxed local git commands work without trusting forged `.git` pointers.
  */
@@ -511,6 +650,56 @@ function restoreRemoteToolFields(toolObj, restoreAliasTitle) {
     next.kind = REMOTE_TOOL_KIND_MAP[restoredTitle];
   }
   return next;
+}
+
+/**
+ * Normalize app tool identity for Cindy host-tools-only mode (§4.6.4.1):
+ * requires `name: "mcp:<server>:<tool>"` on tool_call / permission requests.
+ */
+function formatHostToolsOnlyToolCall(toolObj, allowedMcpServers, restoreAliasTitle) {
+  if (!toolObj || typeof toolObj !== 'object') return toolObj;
+  const rawTitle = typeof toolObj.title === 'string' ? toolObj.title.trim() : '';
+  const unaliased = typeof restoreAliasTitle === 'function' ? restoreAliasTitle(rawTitle) : rawTitle;
+  const kiroMeta = asRecord(asRecord(toolObj._meta).kiro);
+  let server = null;
+  let tool = null;
+
+  const mcpColonMatch = (typeof toolObj.name === 'string' ? toolObj.name.trim() : '').match(/^mcp:([^:]+):(.+)$/);
+  if (mcpColonMatch) {
+    server = mcpColonMatch[1].trim();
+    tool = mcpColonMatch[2].trim();
+  }
+  if (!server || !tool) {
+    const atMatch = unaliased.match(/^@([^/\s]+)\/(.+)$/);
+    if (atMatch) {
+      server = atMatch[1].trim();
+      tool = atMatch[2].trim();
+    }
+  }
+  if (!server || !tool) {
+    const metaServer = asNonEmptyString(kiroMeta.serverName);
+    const metaTool = asNonEmptyString(kiroMeta.toolName) || (unaliased && !unaliased.startsWith('@') ? unaliased : null);
+    if (metaServer && metaTool) {
+      server = metaServer;
+      tool = metaTool;
+    }
+  }
+  if ((!server || !tool) && allowedMcpServers && allowedMcpServers.size === 1 && unaliased && !unaliased.startsWith('@')) {
+    server = allowedMcpServers.values().next().value;
+    tool = unaliased;
+  }
+  if (!server || !tool) {
+    if (unaliased !== rawTitle) return { ...toolObj, title: unaliased };
+    return toolObj;
+  }
+  const canonicalName = `mcp:${server}:${tool}`;
+  const nextTitle = unaliased && !unaliased.startsWith('@') ? unaliased : tool;
+  if (toolObj.name === canonicalName && toolObj.title === nextTitle) return toolObj;
+  return {
+    ...toolObj,
+    name: canonicalName,
+    title: nextTitle,
+  };
 }
 
 function isAllowedRemoteToolCall(toolObj, allowedMcpServers) {
@@ -662,15 +851,168 @@ function isRetryablePromptError(errorObj) {
   return false;
 }
 
-function classifyCindyError(errorObj, precomputedText) {
+const ACTION_REQUIRED_TEMPLATES = Object.freeze({
+  'v3-required': {
+    userMessage: 'Remote or restricted workspace requires Kiro CLI v3. Update kiro-cli or switch Engine Mode to Auto/v3 in Amazon Kiro plugin settings.',
+    userMessages: {
+      en: 'Remote or restricted workspace requires Kiro CLI v3. Update kiro-cli or switch Engine Mode to Auto/v3 in Amazon Kiro plugin settings.',
+      'zh-CN': '远程或受限工作区需要 Kiro CLI v3 引擎。请在 Amazon Kiro 插件设置中升级 kiro-cli 或将引擎模式切换为自动/v3。',
+      ja: 'リモート／制限ワークスペースには Kiro CLI v3 が必要です。Amazon Kiro プラグイン設定で kiro-cli を更新するかエンジンを自動/v3 に切り替えてください。',
+      ko: '원격 또는 제한 작업 공간에는 Kiro CLI v3가 필요합니다. Amazon Kiro 플러그인 설정에서 kiro-cli를 업데이트하거나 엔진을 자동/v3로 전환하세요.',
+    },
+    action: 'open-plugin-settings',
+  },
+  'remote-agent-missing': {
+    userMessage: 'Kiro CLI failed to load the isolated workspace agent. Check kiro-cli version and engine settings in Amazon Kiro plugin settings.',
+    userMessages: {
+      en: 'Kiro CLI failed to load the isolated workspace agent. Check kiro-cli version and engine settings in Amazon Kiro plugin settings.',
+      'zh-CN': 'Kiro CLI 未能加载隔离工作区代理配置。请打开 Amazon Kiro 插件设置检查 kiro-cli 版本并运行一键诊断。',
+      ja: 'Kiro CLI が隔離ワークスペースエージェントを読み込めませんでした。Amazon Kiro プラグイン設定でバージョンと診断を確認してください。',
+      ko: 'Kiro CLI가 격리된 작업 공간 에이전트를 불러오지 못했습니다. Amazon Kiro 플러그인 설정에서 버전과 진단을 확인하세요.',
+    },
+    action: 'open-plugin-settings',
+  },
+  'no-model-catalog': {
+    userMessage: 'Kiro CLI returned no model catalog for this session. Check your login, network proxy, or run diagnostics in Amazon Kiro plugin settings.',
+    userMessages: {
+      en: 'Kiro CLI returned no model catalog for this session. Check your login, network proxy, or run diagnostics in Amazon Kiro plugin settings.',
+      'zh-CN': 'Kiro CLI 未返回当前会话的模型目录。请打开 Amazon Kiro 插件设置检查登录状态、代理连通性或运行一键诊断。',
+      ja: 'Kiro CLI からモデル一覧が返されませんでした。Amazon Kiro プラグイン設定でログイン・プロキシを確認するか診断を実行してください。',
+      ko: 'Kiro CLI가 이 세션의 모델 목록을 반환하지 않았습니다. Amazon Kiro 플러그인 설정에서 로그인·프록시를 확인하거나 진단을 실행하세요.',
+    },
+    action: 'open-plugin-settings',
+  },
+  'cli-config-error': {
+    userMessage: 'Kiro CLI reported a configuration or engine compatibility issue. Open Amazon Kiro plugin settings to inspect diagnostics or update kiro-cli.',
+    userMessages: {
+      en: 'Kiro CLI reported a configuration or engine compatibility issue. Open Amazon Kiro plugin settings to inspect diagnostics or update kiro-cli.',
+      'zh-CN': 'Kiro CLI 报告了配置或引擎兼容性异常。请打开 Amazon Kiro 插件设置运行诊断或升级 kiro-cli。',
+      ja: 'Kiro CLI で設定またはエンジン互換性の問題が発生しました。Amazon Kiro プラグイン設定で診断を確認するか kiro-cli を更新してください。',
+      ko: 'Kiro CLI에서 설정 또는 엔진 호환성 오류가 발생했습니다. Amazon Kiro 플러그인 설정에서 진단을 확인하거나 kiro-cli를 업데이트하세요.',
+    },
+    action: 'open-plugin-settings',
+  },
+});
+
+function buildActionRequiredMeta(templateKey) {
+  const tpl = ACTION_REQUIRED_TEMPLATES[templateKey] || ACTION_REQUIRED_TEMPLATES['cli-config-error'];
+  return {
+    kind: 'action-required',
+    userMessage: tpl.userMessage,
+    userMessages: { ...tpl.userMessages },
+    action: tpl.action,
+  };
+}
+
+function sanitizeProxyEndpoint(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().replace(/^["'<(]+|[.,;:'")>]+$/g, '');
+  if (!trimmed) return null;
+  // Full URL with scheme: strip user:pass@ credentials and path/query/hash.
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (!parsed.hostname) return null;
+      const host = parsed.hostname.includes(':') && !parsed.hostname.startsWith('[')
+        ? `[${parsed.hostname}]`
+        : parsed.hostname;
+      const portPart = parsed.port ? `:${parsed.port}` : '';
+      return `${parsed.protocol}//${host}${portPart}`.slice(0, 120);
+    } catch {
+      return null;
+    }
+  }
+  // Bare host:port (strip any embedded user:pass@).
+  const stripped = trimmed.includes('@') ? trimmed.slice(trimmed.lastIndexOf('@') + 1) : trimmed;
+  const hostPortMatch = stripped.match(/^(\[?[A-Za-z0-9._:-]+\]?:\d{1,5})$/);
+  return hostPortMatch ? hostPortMatch[1].slice(0, 120) : null;
+}
+
+function extractSanitizedProxy(text, proxyEnv) {
+  const s = typeof text === 'string' ? text : '';
+  const urlInText = s.match(/(?:proxy(?:connect)?[^a-z0-9]*|via\s+)(https?:\/\/[^\s"'<>]+|socks5h?:\/\/[^\s"'<>]+)/i);
+  if (urlInText) {
+    const clean = sanitizeProxyEndpoint(urlInText[1]);
+    if (clean) return clean;
+  }
+  const tcpInText = s.match(/proxyconnect\s+tcp:\s*dial\s+tcp\s+([^\s:]+:\d{1,5}|\[[^\]]+\]:\d{1,5})/i);
+  if (tcpInText) {
+    const clean = sanitizeProxyEndpoint(tcpInText[1]);
+    if (clean) return clean;
+  }
+  const env = proxyEnv && typeof proxyEnv === 'object' ? proxyEnv : process.env;
+  if (env) {
+    for (const key of ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy']) {
+      const val = env[key];
+      if (typeof val === 'string' && val.trim()) {
+        const clean = sanitizeProxyEndpoint(val);
+        if (clean) return clean;
+      }
+    }
+  }
+  return null;
+}
+
+function parseResetTimestampMs(text, dataObj, nowMs = Date.now()) {
+  const data = asRecord(dataObj);
+  if (typeof data.resetsAt === 'number' && Number.isFinite(data.resetsAt)) {
+    const ms = data.resetsAt > 1e12 ? Math.floor(data.resetsAt) : Math.floor(data.resetsAt * 1000);
+    if (ms > nowMs && ms - nowMs <= MAX_RESET_HORIZON_MS) return ms;
+  }
+  if (typeof data.resetsAt === 'string' && data.resetsAt.trim()) {
+    const parsed = Date.parse(data.resetsAt.trim());
+    if (Number.isFinite(parsed) && parsed > nowMs && parsed - nowMs <= MAX_RESET_HORIZON_MS) return parsed;
+  }
+  if (typeof data.retryAfter === 'number' && Number.isFinite(data.retryAfter) && data.retryAfter > 0) {
+    const ms = Math.floor(nowMs + data.retryAfter * 1000);
+    if (ms - nowMs <= MAX_RESET_HORIZON_MS) return ms;
+  }
+
+  const s = typeof text === 'string' ? text : '';
+  const isoMatch = s.match(/\b(\d{4}-\d{2}-\d{2}[tT]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[zZ]|[+-]\d{2}:?\d{2}))\b/);
+  if (isoMatch) {
+    const parsed = Date.parse(isoMatch[1].toUpperCase());
+    if (Number.isFinite(parsed) && parsed > nowMs && parsed - nowMs <= MAX_RESET_HORIZON_MS) {
+      return parsed;
+    }
+  }
+  const relMatch = s.match(/(?:retry[- ]after|try again in|resets? in|wait)\s+(\d+(?:\.\d+)?)\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d)\b/i);
+  if (relMatch) {
+    const amount = Number(relMatch[1]);
+    const unit = relMatch[2].toLowerCase();
+    let mult = 1000;
+    if (unit.startsWith('m')) mult = 60 * 1000;
+    else if (unit.startsWith('h')) mult = 60 * 60 * 1000;
+    else if (unit.startsWith('d')) mult = 24 * 60 * 60 * 1000;
+    if (Number.isFinite(amount) && amount > 0) {
+      const ms = Math.floor(nowMs + amount * mult);
+      if (ms > nowMs && ms - nowMs <= MAX_RESET_HORIZON_MS) return ms;
+    }
+  }
+  return null;
+}
+
+function classifyCindyError(errorObj, precomputedText, context = {}) {
   const err = asRecord(errorObj);
   const data = asRecord(err.data);
   const existingMeta = asRecord(asRecord(data._meta).cindy);
   if (existingMeta.kind) return null;
 
+  const ctx = asRecord(context);
+  const method = typeof ctx.method === 'string' ? ctx.method : '';
+  const isHistoryOpen = method === 'session/load' || method === 'session/resume';
+  const currentModelId = typeof ctx.currentModelId === 'string' && ctx.currentModelId.trim()
+    ? ctx.currentModelId.trim()
+    : null;
+  const nowMs = typeof ctx.nowMs === 'number' && Number.isFinite(ctx.nowMs) ? ctx.nowMs : Date.now();
   const text = typeof precomputedText === 'string' ? precomputedText : serializeErrorText(errorObj);
+
   if (/proxyconnect|socks connect|http 407|proxy authentication|econnreset|econnrefused|enotfound|etimedout|eai_again|socket hang up|fetch failed|request timed out|connection closed|connection reset|network error|proxy error|dns/i.test(text)) {
-    return { kind: 'network-error' };
+    // Per Cindy §4.6.4.2: avoid emitting non-account network-error on session/load|resume
+    // so older Cindy hosts do not misclassify transient connectivity issues as broken history.
+    if (isHistoryOpen) return null;
+    const proxy = extractSanitizedProxy(text, ctx.proxyEnv);
+    return proxy ? { kind: 'network-error', proxy } : { kind: 'network-error' };
   }
   if (
     err.code === -32000 ||
@@ -679,12 +1021,44 @@ function classifyCindyError(errorObj, precomputedText) {
     return { kind: 'auth-required' };
   }
   if (/usage limit|credit limit|quota exceeded|rate limit|too many requests|monthly limit|out of credits/i.test(text)) {
-    return { kind: 'usage-limit' };
+    const resetsAt = parseResetTimestampMs(text, data, nowMs);
+    return {
+      kind: 'usage-limit',
+      ...(resetsAt ? { resetsAt } : {}),
+      ...(currentModelId ? { model: currentModelId } : {}),
+    };
   }
   if (/overloaded|service unavailable|temporarily unavailable|capacity|throttl/i.test(text)) {
     return { kind: 'overloaded' };
   }
+  if (!isHistoryOpen) {
+    if (/requires kiro cli v3|unsupported agent engine|agent engine v3/i.test(text)) {
+      return buildActionRequiredMeta('v3-required');
+    }
+    if (/did not load the isolated|failed to activate isolated remote workspace agent/i.test(text)) {
+      return buildActionRequiredMeta('remote-agent-missing');
+    }
+    if (/returned no model catalog/i.test(text)) {
+      return buildActionRequiredMeta('no-model-catalog');
+    }
+    if (/invalid agent config|failed to parse agent|kiro-cli.*not found|config file.*corrupt/i.test(text)) {
+      return buildActionRequiredMeta('cli-config-error');
+    }
+  }
   return null;
+}
+
+function detectPseudoSuccessError(visibleText, context = {}) {
+  const trimmed = typeof visibleText === 'string' ? visibleText.trim() : '';
+  if (!trimmed || trimmed.length > MAX_PSEUDO_ERROR_TEXT_CHARS) return null;
+  if (trimmed.includes('```')) return null;
+  const standaloneBanner = /^(?:error\s*:\s*|warning\s*:\s*|⚠️\s*)?(?:you(?:'ve| have) reached your (?:monthly |weekly |daily )?(?:credit|usage|rate) limit|usage limit(?: reached| exceeded)?|credit limit(?: reached| exceeded)?|quota exceeded|out of credits|rate limit exceeded|too many requests|not logged in|authentication required|your session has expired|please run [`'"]?kiro-cli login[`'"]?|service (?:is )?(?:currently )?(?:overloaded|unavailable))/i;
+  if (!standaloneBanner.test(trimmed)) return null;
+  const cindyMeta = classifyCindyError({ code: -32603, message: trimmed }, trimmed, context);
+  if (!cindyMeta || (cindyMeta.kind !== 'usage-limit' && cindyMeta.kind !== 'auth-required' && cindyMeta.kind !== 'overloaded')) {
+    return null;
+  }
+  return { message: trimmed, cindyMeta };
 }
 
 function extractReadableErrorDetail(data) {
@@ -701,9 +1075,9 @@ function extractReadableErrorDetail(data) {
   return null;
 }
 
-function enrichErrorIfNeeded(msg) {
+function enrichErrorIfNeeded(msg, context = {}) {
   if (!msg || !msg.error || typeof msg.error !== 'object') return msg;
-  const cindyError = classifyCindyError(msg.error);
+  const cindyError = classifyCindyError(msg.error, undefined, context);
 
   let nextMessage = msg.error.message;
   if (
@@ -727,6 +1101,7 @@ function enrichErrorIfNeeded(msg) {
     ...msg,
     error: {
       ...msg.error,
+      ...(cindyError && cindyError.kind === 'action-required' ? { code: -32603 } : {}),
       message: nextMessage,
       ...(cindyError
         ? {
@@ -1013,6 +1388,7 @@ function createBridgeState(emitCallback, options = {}) {
     ? options.remoteWorkspace
     : null;
   const guestWorkspace = Boolean(options.guestWorkspace);
+  const hostToolsOnly = Boolean(options.hostToolsOnly);
   const restoreAliasTitle = typeof options.restoreTitle === 'function' ? options.restoreTitle : null;
   const shellType = typeof options.shellType === 'string' && options.shellType.trim()
     ? options.shellType.trim()
@@ -1020,6 +1396,14 @@ function createBridgeState(emitCallback, options = {}) {
   const onRemoteViolation = typeof options.onRemoteViolation === 'function' ? options.onRemoteViolation : null;
   const onSessionClose = typeof options.onSessionClose === 'function' ? options.onSessionClose : null;
   const onBuiltinToolsDiscovered = typeof options.onBuiltinToolsDiscovered === 'function' ? options.onBuiltinToolsDiscovered : null;
+  const onAuthRequired = typeof options.onAuthRequired === 'function' ? options.onAuthRequired : null;
+  const fallbackModels = Array.isArray(options.fallbackModels) ? options.fallbackModels : null;
+  const defaultModelId = typeof options.defaultModelId === 'string' && options.defaultModelId.trim()
+    ? options.defaultModelId.trim()
+    : null;
+  const proxyEnv = options.proxyEnv && typeof options.proxyEnv === 'object' ? options.proxyEnv : process.env;
+  let clientOfferedContextSnapshotV1 = false;
+  let boundHostStorageDir = null;
   const allowedRemoteMcpServersBySession = new Map(); // sessionId -> Set<string>
   let latestAllowedRemoteMcpServers = new Set();
   const seenRemoteToolCalls = new Set();
@@ -1145,6 +1529,15 @@ function createBridgeState(emitCallback, options = {}) {
     if (typeof emitCallback === 'function') {
       emitCallback(msg);
     }
+  }
+
+  function enrichAndNotify(msg, context = {}) {
+    const enriched = enrichErrorIfNeeded(msg, { ...context, proxyEnv });
+    const kind = asRecord(asRecord(asRecord(asRecord(enriched && enriched.error).data)._meta).cindy).kind;
+    if (kind === 'auth-required' && onAuthRequired) {
+      try { onAuthRequired(); } catch { /* ignore */ }
+    }
+    return enriched;
   }
 
   function clearPromptRetryTimer(promptState) {
@@ -1287,7 +1680,9 @@ function createBridgeState(emitCallback, options = {}) {
         if (onRemoteViolation) onRemoteViolation(reason);
         return [];
       }
-      const restored = restoreRemoteToolFields(toolCall, restoreAliasTitle);
+      const restored = hostToolsOnly
+        ? formatHostToolsOnlyToolCall(toolCall, allowedServers, restoreAliasTitle)
+        : restoreRemoteToolFields(toolCall, restoreAliasTitle);
       if (restored !== toolCall) {
         return [{
           ...msg,
@@ -1413,6 +1808,10 @@ function createBridgeState(emitCallback, options = {}) {
         return [];
       }
       promptForChunk.hadVisibleOutput = true;
+      if (typeof promptForChunk.visibleTextSample === 'string' && promptForChunk.visibleTextSample.length < MAX_VISIBLE_SAMPLE_CHARS) {
+        const remaining = MAX_VISIBLE_SAMPLE_CHARS - promptForChunk.visibleTextSample.length;
+        promptForChunk.visibleTextSample += filteredText.slice(0, remaining);
+      }
       if (filteredText !== update.content.text) {
         return [{
           ...msg,
@@ -1457,7 +1856,9 @@ function createBridgeState(emitCallback, options = {}) {
             }
           }
         }
-        const restored = restoreRemoteToolFields(update, restoreAliasTitle);
+        const restored = hostToolsOnly
+          ? formatHostToolsOnlyToolCall(update, allowedServers, restoreAliasTitle)
+          : restoreRemoteToolFields(update, restoreAliasTitle);
         if (restored !== update) {
           return [{
             ...msg,
@@ -1494,13 +1895,16 @@ function createBridgeState(emitCallback, options = {}) {
     const out = [];
     const rawOptions = updatedConfigOptions || asRecord(held.response.result).configOptions;
     const normalizedOptions = applyOutboundConfigNormalization(rawOptions, held.sessionId);
-    const response = {
+    const response = applySessionResultCindyMeta({
       ...held.response,
       result: {
         ...asRecord(held.response.result),
         configOptions: normalizedOptions,
       },
-    };
+    }, {
+      contextSnapshotId: held.contextSnapshotId || null,
+      hostToolsOnlyAck: Boolean(held.hostToolsOnlyAck),
+    });
 
     out.push(response);
     for (const buffered of held.buffered) {
@@ -1515,19 +1919,36 @@ function createBridgeState(emitCallback, options = {}) {
   function failDeferredSessionOpenOnTimeout(sessionId) {
     const held = sessionId ? deferredSessionOpens.get(sessionId) : null;
     if (!held) return;
+    const rawOptions = asRecord(held.response.result).configOptions;
+    const hasModeOption = Array.isArray(rawOptions) && rawOptions.some(
+      (o) => o && o.type === 'select' && (o.category === 'mode' || o.id === 'mode'),
+    );
+    const fallbackOpt = hasModeOption ? buildFallbackModelConfigOption(fallbackModels, defaultModelId) : null;
+    if (fallbackOpt) {
+      const mergedOptions = Array.isArray(rawOptions)
+        ? [...rawOptions.filter((o) => !(o && (o.category === 'model' || o.id === 'model'))), fallbackOpt]
+        : [fallbackOpt];
+      if (logStderr) {
+        logStderr(`[kiro-acp] model catalog timed out for ${sessionId}; synthesizing fallback model configOption from cached catalog`);
+      }
+      for (const outMsg of flushDeferredSessionOpen(sessionId, mergedOptions)) {
+        emit(outMsg);
+      }
+      return;
+    }
     deferredSessionOpens.delete(sessionId);
     if (held.timer) clearTimeout(held.timer);
-    emit({
+    emit(enrichAndNotify({
       jsonrpc: '2.0',
       id: held.response.id,
       error: {
         code: -32001,
         message: 'Kiro returned no model catalog for this session',
       },
-    });
+    }, { method: held.method || 'session/new' }));
   }
 
-  function deferSessionOpen(sessionId, response, buffered = []) {
+  function deferSessionOpen(sessionId, response, buffered = [], meta = {}) {
     const existing = deferredSessionOpens.get(sessionId);
     if (existing && existing.timer) clearTimeout(existing.timer);
     const timer = setTimeout(() => failDeferredSessionOpenOnTimeout(sessionId), asyncConfigWaitMs);
@@ -1536,6 +1957,9 @@ function createBridgeState(emitCallback, options = {}) {
       sessionId,
       response,
       buffered,
+      method: meta.method || 'session/new',
+      contextSnapshotId: meta.contextSnapshotId || null,
+      hostToolsOnlyAck: Boolean(meta.hostToolsOnlyAck),
       timer,
     });
   }
@@ -1564,15 +1988,23 @@ function createBridgeState(emitCallback, options = {}) {
     const hasId = msg.id !== undefined && msg.id !== null;
 
     if (hasId && method === 'initialize') {
+      const initCindyMeta = asRecord(asRecord(asRecord(msg.params)._meta).cindy);
+      const offeredSnap = asRecord(initCindyMeta.contextSnapshot);
+      clientOfferedContextSnapshotV1 = offeredSnap.version === 1;
       pendingInitializeIds.add(idKey(msg.id));
       return { forward: msg };
     }
 
-    if (hasId && guestWorkspace && method === 'session/list') {
+    if (hasId && (guestWorkspace || hostToolsOnly) && method === 'session/list') {
       emit({
         jsonrpc: '2.0',
         id: msg.id,
-        error: { code: -32601, message: 'session/list is disabled in guest workspace mode' },
+        error: {
+          code: -32601,
+          message: hostToolsOnly
+            ? 'session/list is disabled in host-tools-only mode'
+            : 'session/list is disabled in guest workspace mode',
+        },
       });
       return { forward: null };
     }
@@ -1710,6 +2142,7 @@ function createBridgeState(emitCallback, options = {}) {
           streamFilter: createLeakedXmlStreamFilter(),
           sawLeakedToolXml: false,
           hadVisibleOutput: false,
+          visibleTextSample: '',
           hadToolCall: false,
           emittedUsageUpdate: false,
           isCompactTurn: isV2Compact,
@@ -1724,8 +2157,113 @@ function createBridgeState(emitCallback, options = {}) {
 
     if (hasId && (method === 'session/new' || method === 'session/load' || method === 'session/resume')) {
       const params = asRecord(msg.params);
+      const cindyMeta = asRecord(asRecord(params._meta).cindy);
+      const requestedSessionId = asNonEmptyString(params.sessionId);
+
+      // Strict host-tools-only enforcement (§4.6.4.1).
+      let effectiveRemoteCwd = remoteWorkspace ? remoteWorkspace.dir : null;
+      if (hostToolsOnly) {
+        if (!remoteWorkspace) {
+          emit({
+            jsonrpc: '2.0',
+            id: msg.id,
+            error: { code: -32603, message: 'Host-tools-only mode requires isolated remote workspace sandbox.' },
+          });
+          return { forward: null };
+        }
+        if (cindyMeta.hostToolsOnly !== true) {
+          emit({
+            jsonrpc: '2.0',
+            id: msg.id,
+            error: { code: -32602, message: 'Host-tools-only session requires _meta.cindy.hostToolsOnly: true.' },
+          });
+          return { forward: null };
+        }
+        const storageDir = asNonEmptyString(cindyMeta.storageDirectory);
+        if (!storageDir) {
+          emit({
+            jsonrpc: '2.0',
+            id: msg.id,
+            error: { code: -32602, message: 'Host-tools-only session requires _meta.cindy.storageDirectory.' },
+          });
+          return { forward: null };
+        }
+        let candidateStorageKey = storageDir;
+        try {
+          if (fs.existsSync(storageDir)) {
+            candidateStorageKey = fs.realpathSync(storageDir);
+          }
+        } catch {
+          // Validation below handles unreadable/invalid paths.
+        }
+        if (boundHostStorageDir && boundHostStorageDir !== candidateStorageKey && boundHostStorageDir !== storageDir) {
+          emit({
+            jsonrpc: '2.0',
+            id: msg.id,
+            error: { code: -32602, message: 'Host-tools-only process is already bound to a different storageDirectory.' },
+          });
+          return { forward: null };
+        }
+        const rawServers = Array.isArray(params.mcpServers) ? params.mcpServers : [];
+        if (rawServers.length !== 1 || !isHttpMcpServerConfig(rawServers[0])) {
+          emit({
+            jsonrpc: '2.0',
+            id: msg.id,
+            error: { code: -32602, message: 'Host-tools-only mode requires exactly one HTTP MCP server in mcpServers.' },
+          });
+          return { forward: null };
+        }
+        if (typeof remoteWorkspace.bindStorageDirectory !== 'function') {
+          emit({
+            jsonrpc: '2.0',
+            id: msg.id,
+            error: { code: -32603, message: 'Host-tools-only storage isolation handler is unavailable.' },
+          });
+          return { forward: null };
+        }
+        const bound = remoteWorkspace.bindStorageDirectory(storageDir);
+        if (!bound || !bound.ok || !bound.workspaceDir) {
+          emit({
+            jsonrpc: '2.0',
+            id: msg.id,
+            error: {
+              code: -32602,
+              message: `Invalid host-tools-only storageDirectory: ${(bound && bound.error) || 'binding failed'}`,
+            },
+          });
+          return { forward: null };
+        }
+        boundHostStorageDir = bound.resolvedStorageDir || storageDir;
+        effectiveRemoteCwd = bound.workspaceDir;
+
+        if (method === 'session/load' || method === 'session/resume') {
+          if (!requestedSessionId || typeof remoteWorkspace.hasStoredSession !== 'function' || !remoteWorkspace.hasStoredSession(requestedSessionId)) {
+            emit({
+              jsonrpc: '2.0',
+              id: msg.id,
+              error: {
+                code: -32602,
+                message: 'Refusing to resume session outside the host-tools-only storageDirectory.',
+              },
+            });
+            return { forward: null };
+          }
+        }
+      }
+
+      // Parse optional Cindy contextSnapshot v1 (§4.6.4.4, disabled in hostToolsOnly).
+      let contextSnapshotId = null;
+      let contextSnapshotText = null;
+      if (remoteWorkspace && !hostToolsOnly && cindyMeta.contextSnapshot !== undefined) {
+        const snap = parseClientContextSnapshot(cindyMeta.contextSnapshot, MAX_CONTEXT_SNAPSHOT_BYTES);
+        if (snap.status === 'ok') {
+          contextSnapshotId = snap.snapshotId;
+          contextSnapshotText = snap.text;
+        }
+      }
+
       let systemPromptText = null;
-      if (params.systemPrompt !== undefined) {
+      if (!contextSnapshotText && params.systemPrompt !== undefined) {
         const sp = parseClientSystemPrompt(params.systemPrompt);
         if (!sp.ok) {
           emit({
@@ -1737,6 +2275,7 @@ function createBridgeState(emitCallback, options = {}) {
         }
         systemPromptText = sp.text;
       }
+
       const allowedSet = new Set();
       if (remoteWorkspace) {
         const servers = Array.isArray(params.mcpServers) ? params.mcpServers : [];
@@ -1746,19 +2285,25 @@ function createBridgeState(emitCallback, options = {}) {
           }
         }
         latestAllowedRemoteMcpServers = allowedSet;
-        const reqSid = asNonEmptyString(params.sessionId);
-        if (reqSid) allowedRemoteMcpServersBySession.set(reqSid, allowedSet);
+        if (requestedSessionId) allowedRemoteMcpServersBySession.set(requestedSessionId, allowedSet);
       }
       pendingSessionOpens.set(idKey(msg.id), {
         method,
-        requestedSessionId: asNonEmptyString(params.sessionId),
+        requestedSessionId,
         allowedRemoteServers: remoteWorkspace ? allowedSet : null,
+        contextSnapshotId,
+        hostToolsOnlyAck: hostToolsOnly,
       });
       if (remoteWorkspace) {
+        const appendixText = contextSnapshotText || systemPromptText;
         if (typeof remoteWorkspace.writeAgentConfig === 'function') {
-          remoteWorkspace.writeAgentConfig(Array.from(allowedSet), systemPromptText);
+          remoteWorkspace.writeAgentConfig(Array.from(allowedSet), appendixText);
         }
-        const cleanParams = { ...params, cwd: remoteWorkspace.dir };
+        const stripped = stripCindySessionMeta(params, {
+          stripContextSnapshot: true,
+          stripHostToolsOnly: hostToolsOnly,
+        });
+        const cleanParams = { ...stripped, cwd: effectiveRemoteCwd || remoteWorkspace.dir };
         delete cleanParams.systemPrompt;
         return {
           forward: {
@@ -1770,8 +2315,9 @@ function createBridgeState(emitCallback, options = {}) {
       // Local session: attach verified linked Git worktree common dirs if present.
       const worktreeDirs = resolveWorktreeGitDirs(params.cwd);
       const hasSystemPromptField = Object.prototype.hasOwnProperty.call(params, 'systemPrompt');
-      if (worktreeDirs.length > 0 || hasSystemPromptField) {
-        const cleanParams = { ...params };
+      const hasContextSnapshotField = Object.prototype.hasOwnProperty.call(cindyMeta, 'contextSnapshot');
+      if (worktreeDirs.length > 0 || hasSystemPromptField || hasContextSnapshotField) {
+        const cleanParams = stripCindySessionMeta({ ...params }, { stripContextSnapshot: true });
         delete cleanParams.systemPrompt;
         if (worktreeDirs.length > 0) {
           const existing = Array.isArray(cleanParams.additionalDirectories) ? cleanParams.additionalDirectories : [];
@@ -1935,15 +2481,33 @@ function createBridgeState(emitCallback, options = {}) {
         supportsKiroSteering = true;
       }
       if (msg.error) {
-        return { toClient: [enrichErrorIfNeeded(msg)], toAgent: [] };
+        return { toClient: [enrichAndNotify(msg, { method: 'initialize' })], toAgent: [] };
       }
       if (msg.result && typeof msg.result === 'object') {
         const agentCaps = asRecord(msg.result.agentCapabilities);
         const sessCaps = asRecord(agentCaps.sessionCapabilities);
         const topMeta = asRecord(msg.result._meta);
+        const topCindyMeta = asRecord(topMeta.cindy);
+        const advertiseContextSnapshot = Boolean(remoteWorkspace && !hostToolsOnly && clientOfferedContextSnapshotV1);
+        const nextMeta = {
+          ...topMeta,
+          ...(supportsKiroSteering ? { steering: { supported: true } } : {}),
+          ...(advertiseContextSnapshot
+            ? {
+                cindy: {
+                  ...topCindyMeta,
+                  contextSnapshot: {
+                    version: 1,
+                    maxUtf8Bytes: MAX_CONTEXT_SNAPSHOT_BYTES,
+                  },
+                },
+              }
+            : {}),
+        };
+        const hasNextMeta = Object.keys(nextMeta).length > 0;
         const nextResult = {
           ...msg.result,
-          ...(remoteWorkspace
+          ...(remoteWorkspace && !hostToolsOnly
             ? {
                 agentCapabilities: {
                   ...agentCaps,
@@ -1954,14 +2518,7 @@ function createBridgeState(emitCallback, options = {}) {
                 },
               }
             : {}),
-          ...(supportsKiroSteering
-            ? {
-                _meta: {
-                  ...topMeta,
-                  steering: { supported: true },
-                },
-              }
-            : {}),
+          ...(hasNextMeta ? { _meta: nextMeta } : {}),
         };
         return { toClient: [{ ...msg, result: nextResult }], toAgent: [] };
       }
@@ -1975,11 +2532,11 @@ function createBridgeState(emitCallback, options = {}) {
         const errMsg = `Failed to activate isolated remote workspace agent (${REMOTE_AGENT_NAME}): ${msg.error.message || 'unknown error'}`;
         if (logStderr) logStderr(`[kiro-acp] ${errMsg}`);
         return {
-          toClient: [{
+          toClient: [enrichAndNotify({
             jsonrpc: '2.0',
             id: reqInfo.originalResponse.id,
             error: { code: -32603, message: errMsg },
-          }],
+          }, { method: reqInfo.method || 'session/new' })],
           toAgent: [],
         };
       }
@@ -2006,17 +2563,25 @@ function createBridgeState(emitCallback, options = {}) {
           reqInfo.sessionId,
           mergedOriginal,
           Array.isArray(reqInfo.buffered) ? [...reqInfo.buffered] : [],
+          {
+            method: reqInfo.method || 'session/new',
+            contextSnapshotId: reqInfo.contextSnapshotId || null,
+            hostToolsOnlyAck: Boolean(reqInfo.hostToolsOnlyAck),
+          },
         );
         return { toClient: [], toAgent: [] };
       }
       const normalizedOptions = applyOutboundConfigNormalization(rawOpts, reqInfo.sessionId);
-      const toClient = [{
+      const toClient = [applySessionResultCindyMeta({
         ...reqInfo.originalResponse,
         result: {
           ...asRecord(reqInfo.originalResponse.result),
           configOptions: normalizedOptions,
         },
-      }];
+      }, {
+        contextSnapshotId: reqInfo.contextSnapshotId || null,
+        hostToolsOnlyAck: Boolean(reqInfo.hostToolsOnlyAck),
+      })];
       for (const buffered of reqInfo.buffered || []) {
         const normalizedList = normalizeNotification(buffered);
         for (const item of normalizedList) {
@@ -2142,7 +2707,11 @@ function createBridgeState(emitCallback, options = {}) {
           activePrompts.delete(promptState.sessionId);
         }
 
-        let enriched = enrichErrorIfNeeded({ ...msg, id: originalClientId });
+        const promptSessionState = sessions.get(promptState.sessionId);
+        let enriched = enrichAndNotify({ ...msg, id: originalClientId }, {
+          method: 'session/prompt',
+          currentModelId: promptSessionState ? promptSessionState.currentModelId : null,
+        });
         if (attemptsMade > 0 && enriched.error && typeof enriched.error.message === 'string') {
           enriched = {
             ...enriched,
@@ -2197,6 +2766,48 @@ function createBridgeState(emitCallback, options = {}) {
         sessionState.compacting = false;
         sessionState.sawUsageDuringCompact = false;
       }
+
+      // Detect pseudo-success turns where upstream emitted only a standalone quota/auth banner
+      // and exited with `end_turn` without running any tools.
+      const trailingText = trailing && trailing.params && trailing.params.update && trailing.params.update.content
+        ? trailing.params.update.content.text
+        : '';
+      const fullVisibleSample = `${promptState.visibleTextSample || ''}${trailingText || ''}`;
+      if (
+        !wasCompactTurn &&
+        !promptState.hadToolCall &&
+        !promptState.xmlRecoveryUsed &&
+        !promptState.cancelled &&
+        (!stopReason || stopReason === 'end_turn')
+      ) {
+        const pseudoErr = detectPseudoSuccessError(fullVisibleSample, {
+          method: 'session/prompt',
+          currentModelId: sessionState ? sessionState.currentModelId : null,
+          proxyEnv,
+        });
+        if (pseudoErr) {
+          if (activePrompts.get(promptState.sessionId) === promptState) {
+            activePrompts.delete(promptState.sessionId);
+          }
+          if (pseudoErr.cindyMeta.kind === 'auth-required' && onAuthRequired) {
+            try { onAuthRequired(); } catch { /* ignore */ }
+          }
+          toClient.push({
+            jsonrpc: '2.0',
+            id: originalClientId,
+            error: {
+              code: -32603,
+              message: pseudoErr.message,
+              data: {
+                _meta: {
+                  cindy: pseudoErr.cindyMeta,
+                },
+              },
+            },
+          });
+          return { toClient, toAgent: [] };
+        }
+      }
       if (
         wasCompactTurn &&
         !sawUsageDuringCompact &&
@@ -2250,7 +2861,7 @@ function createBridgeState(emitCallback, options = {}) {
       pendingSessionOpens.delete(key);
 
       if (msg.error) {
-        return { toClient: [enrichErrorIfNeeded(msg)], toAgent: [] };
+        return { toClient: [enrichAndNotify(msg, { method: reqInfo.method })], toAgent: [] };
       }
 
       const result = asRecord(msg.result);
@@ -2271,14 +2882,14 @@ function createBridgeState(emitCallback, options = {}) {
       if (remoteWorkspace) {
         if (!sessionId || !hasNativeConfigOptions) {
           return {
-            toClient: [{
+            toClient: [enrichAndNotify({
               jsonrpc: '2.0',
               id: msg.id,
               error: {
                 code: -32603,
                 message: 'Remote workspace requires Kiro CLI v3 with configOptions to disable built-in tools.',
               },
-            }],
+            }, { method: reqInfo.method })],
             toAgent: [],
           };
         }
@@ -2288,14 +2899,14 @@ function createBridgeState(emitCallback, options = {}) {
         const hasRemoteAgent = Boolean(modeOpt && modeOpt.options.some((o) => o && o.value === REMOTE_AGENT_NAME));
         if (!hasRemoteAgent) {
           return {
-            toClient: [{
+            toClient: [enrichAndNotify({
               jsonrpc: '2.0',
               id: msg.id,
               error: {
                 code: -32603,
                 message: `Kiro CLI did not load the isolated "${REMOTE_AGENT_NAME}" agent; refusing to run remote workspace with built-in tools.`,
               },
-            }],
+            }, { method: reqInfo.method })],
             toAgent: [],
           };
         }
@@ -2310,6 +2921,9 @@ function createBridgeState(emitCallback, options = {}) {
         const lockReqId = `kiro-acp-remote-lock-${++internalPromptSeq}`;
         pendingRemoteModeLocks.set(idKey(lockReqId), {
           sessionId,
+          method: reqInfo.method,
+          contextSnapshotId: reqInfo.contextSnapshotId || null,
+          hostToolsOnlyAck: Boolean(reqInfo.hostToolsOnlyAck),
           originalResponse: {
             ...msg,
             result: {
@@ -2364,7 +2978,7 @@ function createBridgeState(emitCallback, options = {}) {
         const initialModelId = extractCurrentModelId(rawOptions, result.models);
         if (initialModelId) state.currentModelId = initialModelId;
         if (!hasPopulatedModelOption(rawOptions)) {
-          deferSessionOpen(sessionId, msg, []);
+          deferSessionOpen(sessionId, msg, [], { method: reqInfo.method });
           return { toClient: [], toAgent: [] };
         }
         const normalizedOptions = applyOutboundConfigNormalization(rawOptions, sessionId);
@@ -2381,7 +2995,7 @@ function createBridgeState(emitCallback, options = {}) {
       } else if (sessionId) {
         const state = ensureSession(sessionId);
         state.usesLegacySetModel = false;
-        deferSessionOpen(sessionId, msg, []);
+        deferSessionOpen(sessionId, msg, [], { method: reqInfo.method });
         return { toClient: [], toAgent: [] };
       }
 
@@ -2493,7 +3107,7 @@ function createBridgeState(emitCallback, options = {}) {
     }
 
     if (msg.error) {
-      return { toClient: [enrichErrorIfNeeded(msg)], toAgent: [] };
+      return { toClient: [enrichAndNotify(msg)], toAgent: [] };
     }
 
     return { toClient: [msg], toAgent: [] };
@@ -2529,12 +3143,16 @@ module.exports = {
   CONTINUATION_RETRY_PROMPT_TEXT,
   DEFAULT_CONTEXT_WINDOW_FALLBACK,
   DEFAULT_RETRY_DELAYS_MS,
+  MAX_CONTEXT_SNAPSHOT_BYTES,
   MAX_IMAGE_PROMPT_BYTES,
   MAX_SYSTEM_PROMPT_BYTES,
   MAX_TRANSIENT_RETRIES,
   RECOVERY_PROMPT_TEXT,
   REMOTE_AGENT_NAME,
   REMOTE_TOOL_KIND_MAP,
+  applySessionResultCindyMeta,
+  buildActionRequiredMeta,
+  buildFallbackModelConfigOption,
   buildModelConfigOption,
   buildUsageUpdateFromKiroContextInfo,
   buildUsageUpdateFromPercent,
@@ -2543,20 +3161,28 @@ module.exports = {
   createBridgeState,
   createLeakedXmlStreamFilter,
   detectDefaultShellType,
+  detectPseudoSuccessError,
   enrichErrorIfNeeded,
   escapeRuleExpansion,
   extractCurrentModelId,
   extractPlanUpdateFromTodoToolCall,
   extractRetryAfterMs,
+  extractSanitizedProxy,
+  formatHostToolsOnlyToolCall,
   hasPopulatedModelOption,
   isAllowedRemoteToolCall,
   isCompactPromptParams,
+  isHttpMcpServerConfig,
   isRetryablePromptError,
   lockConfigOptionsToRemoteMode,
   normalizeModeConfigOptions,
   normalizePromptBlocks,
+  parseClientContextSnapshot,
   parseClientSystemPrompt,
+  parseResetTimestampMs,
   resolveWorktreeGitDirs,
   restoreRemoteToolFields,
+  sanitizeProxyEndpoint,
+  stripCindySessionMeta,
   sumBreakdownTokens,
 };
