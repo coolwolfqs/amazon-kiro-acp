@@ -43,6 +43,7 @@ const DEFAULT_RETRY_DELAYS_MS = Object.freeze([1500, 3000]);
 const MAX_RETRY_AFTER_MS = 15000;
 const MAX_TRACKED_SESSIONS = 64;
 const MAX_SYSTEM_PROMPT_BYTES = 32 * 1024;
+const MAX_IMAGE_PROMPT_BYTES = 12 * 1024 * 1024;
 const MAX_WORKTREE_DEPTH = 32;
 const DEFAULT_CONTEXT_WINDOW_FALLBACK = 200000;
 const BUILTIN_CONTEXT_WINDOWS = Object.freeze({
@@ -205,10 +206,11 @@ function buildUsageUpdateFromPercent(sessionId, rawPct, contextWindowSize, compa
   };
 }
 
-function buildUsageUpdateFromKiroContextInfo(sessionId, update, contextWindowSize, compacted = false) {
+function buildUsageUpdateFromKiroContextInfo(sessionId, update, contextWindowSize, compacted = false, prevOutputTokens = null) {
   if (!sessionId || !update || update.sessionUpdate !== 'session_info_update') return null;
   const kiro = asRecord(asRecord(update._meta).kiro);
-  if (kiro.kind !== 'context_usage') return null;
+  const hasContextInfo = kiro.kind === 'context_usage' || kiro.contextUsage !== undefined || kiro.breakdown !== undefined || typeof kiro.usagePercentage === 'number';
+  if (!hasContextInfo) return null;
 
   const size = typeof contextWindowSize === 'number' && Number.isFinite(contextWindowSize) && contextWindowSize > 0
     ? Math.floor(contextWindowSize)
@@ -219,7 +221,18 @@ function buildUsageUpdateFromKiroContextInfo(sessionId, update, contextWindowSiz
     ? kiro.usagePercentage
     : (typeof ctxObj.usagePercentage === 'number' ? ctxObj.usagePercentage : NaN);
 
-  const breakdownSum = sumBreakdownTokens(kiro.breakdown);
+  const breakdown = asRecord(kiro.breakdown);
+  const breakdownSum = sumBreakdownTokens(breakdown);
+  const kiroRespEntry = asRecord(breakdown.kiroResponses);
+  const cumulativeOutputTokens = typeof kiroRespEntry.tokens === 'number' && Number.isFinite(kiroRespEntry.tokens) && kiroRespEntry.tokens >= 0
+    ? Math.floor(kiroRespEntry.tokens)
+    : null;
+  const outputDelta = (
+    cumulativeOutputTokens !== null &&
+    typeof prevOutputTokens === 'number' &&
+    cumulativeOutputTokens > prevOutputTokens
+  ) ? (cumulativeOutputTokens - prevOutputTokens) : null;
+
   const pctTokens = Number.isFinite(rawPct) && rawPct >= 0
     ? Math.round((Math.min(100, rawPct) / 100) * size)
     : 0;
@@ -239,9 +252,14 @@ function buildUsageUpdateFromKiroContextInfo(sessionId, update, contextWindowSiz
     used = pctTokens > 0 ? pctTokens : breakdownSum;
   }
   used = Math.min(size, Math.max(0, Math.floor(used)));
-  if (used <= 0 && !compacted) return null;
+  const isCompacted = Boolean(compacted || kiro.compacted || kiro.autoCompacted);
+  if (used <= 0 && !isCompacted) return null;
 
-  return {
+  const cindyMeta = {};
+  if (isCompacted) cindyMeta.compacted = true;
+  if (outputDelta !== null) cindyMeta.requestUsage = { outputTokens: outputDelta };
+
+  const notif = {
     jsonrpc: '2.0',
     method: 'session/update',
     params: {
@@ -250,10 +268,57 @@ function buildUsageUpdateFromKiroContextInfo(sessionId, update, contextWindowSiz
         sessionUpdate: 'usage_update',
         used,
         size,
-        ...(compacted ? { _meta: { cindy: { compacted: true } } } : {}),
+        ...(Object.keys(cindyMeta).length > 0 ? { _meta: { cindy: cindyMeta } } : {}),
       },
     },
   };
+  if (cumulativeOutputTokens !== null) {
+    Object.defineProperty(notif, '__cumulativeOutputTokens', { value: cumulativeOutputTokens, enumerable: false });
+  }
+  return notif;
+}
+
+/**
+ * Validate prompt content blocks and downgrade `resource` / `embedded_context`
+ * blocks into text when running against an engine (like v2) that does not support
+ * `promptCapabilities.embeddedContext`.
+ */
+function normalizePromptBlocks(blocks, { supportsEmbeddedContext = true } = {}) {
+  if (!Array.isArray(blocks)) return { ok: true, blocks, changed: false };
+  let changed = false;
+  const out = [];
+  for (const block of blocks) {
+    if (!block || typeof block !== 'object') {
+      out.push(block);
+      continue;
+    }
+    if (block.type === 'image') {
+      const dataStr = typeof block.data === 'string' ? block.data : '';
+      if (!dataStr && !block.uri) {
+        return { ok: false, message: 'Invalid image prompt block: missing image data or uri.' };
+      }
+      if (dataStr) {
+        const approxBytes = Math.floor((dataStr.length * 3) / 4);
+        if (approxBytes > MAX_IMAGE_PROMPT_BYTES) {
+          return { ok: false, message: `Image prompt block exceeds ${Math.round(MAX_IMAGE_PROMPT_BYTES / (1024 * 1024))} MiB limit.` };
+        }
+      }
+      out.push(block);
+      continue;
+    }
+    if (!supportsEmbeddedContext && (block.type === 'resource' || block.type === 'embedded_context')) {
+      const res = asRecord(block.resource || block);
+      const uri = asNonEmptyString(res.uri || block.uri) || 'context';
+      const text = typeof res.text === 'string' ? res.text : (typeof block.text === 'string' ? block.text : '');
+      if (text) {
+        changed = true;
+        out.push({ type: 'text', text: `[Context: ${uri}]\n${text}` });
+        continue;
+      }
+    }
+    out.push(block);
+  }
+  return { ok: true, blocks: changed ? out : blocks, changed };
 }
 
 const REMOTE_AGENT_NAME = 'cindy-remote';
@@ -953,9 +1018,52 @@ function createBridgeState(emitCallback, options = {}) {
     ? options.shellType.trim()
     : detectDefaultShellType();
   const onRemoteViolation = typeof options.onRemoteViolation === 'function' ? options.onRemoteViolation : null;
-  const allowedRemoteMcpServers = new Set();
+  const onSessionClose = typeof options.onSessionClose === 'function' ? options.onSessionClose : null;
+  const onBuiltinToolsDiscovered = typeof options.onBuiltinToolsDiscovered === 'function' ? options.onBuiltinToolsDiscovered : null;
+  const allowedRemoteMcpServersBySession = new Map(); // sessionId -> Set<string>
+  let latestAllowedRemoteMcpServers = new Set();
   const seenRemoteToolCalls = new Set();
   const seenPlanDigests = new Map();
+  const activePrompts = new Map(); // sessionId -> promptState
+  const deferredSessionOpens = new Map(); // sessionId -> held
+
+  function getAllowedRemoteServersForSession(sessionId) {
+    if (sessionId && allowedRemoteMcpServersBySession.has(sessionId)) {
+      return allowedRemoteMcpServersBySession.get(sessionId);
+    }
+    return latestAllowedRemoteMcpServers;
+  }
+
+  function findActivePromptByRequestKey(key) {
+    if (!key) return null;
+    for (const st of activePrompts.values()) {
+      if (key === st.currentRequestIdKey || (st.pendingRequestKeys && st.pendingRequestKeys.has(key))) {
+        return st;
+      }
+    }
+    return null;
+  }
+
+  function cleanupSession(sessionId) {
+    if (!sessionId) return;
+    const promptState = activePrompts.get(sessionId);
+    if (promptState) {
+      clearPromptRetryTimer(promptState);
+      activePrompts.delete(sessionId);
+    }
+    const deferred = deferredSessionOpens.get(sessionId);
+    if (deferred) {
+      if (deferred.timer) clearTimeout(deferred.timer);
+      deferredSessionOpens.delete(sessionId);
+    }
+    sessions.delete(sessionId);
+    allowedRemoteMcpServersBySession.delete(sessionId);
+    seenPlanDigests.delete(sessionId);
+    earlyConfigOptions.delete(sessionId);
+    if (onSessionClose) {
+      try { onSessionClose(sessionId); } catch { /* ignore */ }
+    }
+  }
   const contextWindows = new Map(Object.entries(BUILTIN_CONTEXT_WINDOWS));
   if (options.contextWindows && typeof options.contextWindows === 'object') {
     const entries = options.contextWindows instanceof Map
@@ -986,8 +1094,7 @@ function createBridgeState(emitCallback, options = {}) {
   let modeDefaultIsVibe = false;
   let supportsKiroCompact = Boolean(options.supportsKiroCompact);
   let supportsKiroSteering = Boolean(options.supportsKiroSteering);
-  let deferredSessionOpen = null;
-  let activePrompt = null;
+  let supportsEmbeddedContext = options.supportsEmbeddedContext !== undefined ? Boolean(options.supportsEmbeddedContext) : true;
   let internalPromptSeq = 0;
 
   function setContextWindows(nextMap) {
@@ -1011,6 +1118,7 @@ function createBridgeState(emitCallback, options = {}) {
         remoteLocked: false,
         currentModelId: null,
         lastUsage: null,
+        lastCumulativeOutputTokens: null,
         compacting: false,
         sawUsageDuringCompact: false,
       };
@@ -1067,15 +1175,20 @@ function createBridgeState(emitCallback, options = {}) {
     const nextUsed = usageNotif.params.update.used;
     const nextSize = usageNotif.params.update.size;
     const prev = sessionState.lastUsage;
-    const inActiveTurn = Boolean(activePrompt && activePrompt.sessionId === sessionId);
-    const forceForTurn = inActiveTurn && !activePrompt.emittedUsageUpdate;
-    if (compacted) {
+    const promptForSession = activePrompts.get(sessionId) || null;
+    const inActiveTurn = Boolean(promptForSession);
+    const forceForTurn = inActiveTurn && !promptForSession.emittedUsageUpdate;
+    if (typeof usageNotif.__cumulativeOutputTokens === 'number') {
+      sessionState.lastCumulativeOutputTokens = usageNotif.__cumulativeOutputTokens;
+    }
+    if (compacted || (usageNotif.params.update._meta && usageNotif.params.update._meta.cindy && usageNotif.params.update._meta.cindy.compacted)) {
       sessionState.sawUsageDuringCompact = true;
     }
-    const changed = compacted || forceForTurn || !prev || prev.used !== nextUsed || prev.size !== nextSize;
+    const hasRequestUsage = Boolean(usageNotif.params.update._meta && usageNotif.params.update._meta.cindy && usageNotif.params.update._meta.cindy.requestUsage);
+    const changed = compacted || hasRequestUsage || forceForTurn || !prev || prev.used !== nextUsed || prev.size !== nextSize;
     sessionState.lastUsage = { used: nextUsed, size: nextSize };
     if (changed) {
-      if (inActiveTurn) activePrompt.emittedUsageUpdate = true;
+      if (inActiveTurn) promptForSession.emittedUsageUpdate = true;
       return usageNotif;
     }
     return null;
@@ -1098,7 +1211,16 @@ function createBridgeState(emitCallback, options = {}) {
       }
       return [msg];
     }
-    if (msg.method === '_kiro.dev/commands/available' && msg.params && Array.isArray(msg.params.commands)) {
+    if (msg.method === '_kiro.dev/commands/available' && msg.params) {
+      if (onBuiltinToolsDiscovered && Array.isArray(msg.params.tools)) {
+        const builtinNames = msg.params.tools
+          .filter((t) => t && (t.source === 'built-in' || t.source === 'builtin') && typeof t.name === 'string')
+          .map((t) => t.name);
+        if (builtinNames.length > 0) {
+          try { onBuiltinToolsDiscovered(builtinNames); } catch { /* ignore */ }
+        }
+      }
+      if (!Array.isArray(msg.params.commands)) return [msg];
       const sid = asNonEmptyString(msg.params.sessionId);
       const hasCompact = msg.params.commands.some((cmd) => {
         const name = asNonEmptyString(cmd && cmd.name);
@@ -1127,27 +1249,39 @@ function createBridgeState(emitCallback, options = {}) {
       }
       return [msg];
     }
-    if (remoteWorkspace && msg.method === '_kiro/tools/didChange' && msg.params) {
-      const sid = asNonEmptyString(msg.params.sessionId);
-      const st = sid ? sessions.get(sid) : null;
-      if (st && st.remoteLocked && Array.isArray(msg.params.tags)) {
-        const builtinTag = msg.params.tags.find((t) => t && t.source === 'builtin');
-        if (builtinTag) {
-          const reason = `[kiro-acp] Remote workspace violation: built-in tool tag "${builtinTag.tag}" remained enabled after isolation.`;
-          if (logStderr) logStderr(reason);
-          if (onRemoteViolation) onRemoteViolation(reason);
-          return [];
+    if (msg.method === '_kiro/tools/didChange' && msg.params) {
+      if (onBuiltinToolsDiscovered && Array.isArray(msg.params.tools)) {
+        const builtinNames = msg.params.tools
+          .filter((t) => t && (t.source === 'built-in' || t.source === 'builtin') && typeof t.name === 'string')
+          .map((t) => t.name);
+        if (builtinNames.length > 0) {
+          try { onBuiltinToolsDiscovered(builtinNames); } catch { /* ignore */ }
+        }
+      }
+      if (remoteWorkspace) {
+        const sid = asNonEmptyString(msg.params.sessionId);
+        const st = sid ? sessions.get(sid) : null;
+        if (st && st.remoteLocked && Array.isArray(msg.params.tags)) {
+          const builtinTag = msg.params.tags.find((t) => t && t.source === 'builtin');
+          if (builtinTag) {
+            const reason = `[kiro-acp] Remote workspace violation: built-in tool tag "${builtinTag.tag}" remained enabled after isolation.`;
+            if (logStderr) logStderr(reason);
+            if (onRemoteViolation) onRemoteViolation(reason);
+            return [];
+          }
         }
       }
       return [msg];
     }
     if (remoteWorkspace && msg.method === 'session/request_permission' && msg.params) {
+      const sid = asNonEmptyString(msg.params.sessionId);
+      const allowedServers = getAllowedRemoteServersForSession(sid);
       const toolCall = asRecord(msg.params.toolCall);
       const checkObj = {
         ...toolCall,
         _meta: msg.params._meta || toolCall._meta,
       };
-      if (!isAllowedRemoteToolCall(checkObj, allowedRemoteMcpServers)) {
+      if (!isAllowedRemoteToolCall(checkObj, allowedServers)) {
         const reason = `[kiro-acp] Remote workspace violation: blocked non-MCP permission request for "${toolCall.title || 'unknown'}".`;
         if (logStderr) logStderr(reason);
         if (onRemoteViolation) onRemoteViolation(reason);
@@ -1210,9 +1344,25 @@ function createBridgeState(emitCallback, options = {}) {
     }
     if (update.sessionUpdate === 'session_info_update' && sessionId) {
       const sessionState = ensureSession(sessionId);
+      const kiroInfo = asRecord(asRecord(update._meta).kiro);
+      if (kiroInfo.modelFallback && typeof kiroInfo.modelFallback === 'object') {
+        const fb = asRecord(kiroInfo.modelFallback);
+        const fromModel = asNonEmptyString(fb.fromModel || fb.requestedModel || fb.from);
+        const toModel = asNonEmptyString(fb.toModel || fb.actualModel || fb.to);
+        if (toModel) sessionState.currentModelId = toModel;
+        if (logStderr) {
+          logStderr(`[kiro-acp] model fallback in session ${sessionId}: ${fromModel || 'requested'} -> ${toModel || 'fallback'}${fb.reason ? ` (${fb.reason})` : ''}`);
+        }
+      }
       const compacted = Boolean(sessionState && sessionState.compacting);
       const size = resolveSessionContextWindow(sessionId);
-      const usageNotif = buildUsageUpdateFromKiroContextInfo(sessionId, update, size, compacted);
+      const usageNotif = buildUsageUpdateFromKiroContextInfo(
+        sessionId,
+        update,
+        size,
+        compacted,
+        sessionState.lastCumulativeOutputTokens,
+      );
       const emitUsage = recordAndFilterUsageUpdate(sessionId, usageNotif, compacted);
       if (emitUsage) {
         return [msg, emitUsage];
@@ -1245,22 +1395,24 @@ function createBridgeState(emitCallback, options = {}) {
         }
       }
     }
+    const promptForChunk = sessionId
+      ? activePrompts.get(sessionId)
+      : (activePrompts.size === 1 ? activePrompts.values().next().value : null);
     if (
       update.sessionUpdate === 'agent_message_chunk' &&
       update.content &&
       update.content.type === 'text' &&
       typeof update.content.text === 'string' &&
-      activePrompt &&
-      (!sessionId || sessionId === activePrompt.sessionId)
+      promptForChunk
     ) {
-      const filteredText = activePrompt.streamFilter.push(update.content.text);
-      if (activePrompt.streamFilter.hasDetectedLeak()) {
-        activePrompt.sawLeakedToolXml = true;
+      const filteredText = promptForChunk.streamFilter.push(update.content.text);
+      if (promptForChunk.streamFilter.hasDetectedLeak()) {
+        promptForChunk.sawLeakedToolXml = true;
       }
       if (filteredText.length === 0) {
         return [];
       }
-      activePrompt.hadVisibleOutput = true;
+      promptForChunk.hadVisibleOutput = true;
       if (filteredText !== update.content.text) {
         return [{
           ...msg,
@@ -1278,10 +1430,11 @@ function createBridgeState(emitCallback, options = {}) {
       }
     }
     if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
-      if (activePrompt && (!sessionId || sessionId === activePrompt.sessionId)) {
-        activePrompt.hadToolCall = true;
+      if (promptForChunk) {
+        promptForChunk.hadToolCall = true;
       }
       if (remoteWorkspace) {
+        const allowedServers = getAllowedRemoteServersForSession(sessionId);
         const callId = asNonEmptyString(update.toolCallId);
         const hasIdentityFields = Boolean(
           (typeof update.title === 'string' && update.title.trim()) ||
@@ -1290,7 +1443,7 @@ function createBridgeState(emitCallback, options = {}) {
         );
         const mustValidate = update.sessionUpdate === 'tool_call' || hasIdentityFields || (callId && !seenRemoteToolCalls.has(callId));
         if (mustValidate) {
-          if (!isAllowedRemoteToolCall(update, allowedRemoteMcpServers)) {
+          if (!isAllowedRemoteToolCall(update, allowedServers)) {
             const reason = `[kiro-acp] Remote workspace violation: blocked non-MCP ${update.sessionUpdate} "${update.title || 'unknown'}".`;
             if (logStderr) logStderr(reason);
             if (onRemoteViolation) onRemoteViolation(reason);
@@ -1332,10 +1485,10 @@ function createBridgeState(emitCallback, options = {}) {
     return [msg];
   }
 
-  function flushDeferredSessionOpen(updatedConfigOptions) {
-    if (!deferredSessionOpen) return [];
-    const held = deferredSessionOpen;
-    deferredSessionOpen = null;
+  function flushDeferredSessionOpen(sessionId, updatedConfigOptions) {
+    const held = sessionId ? deferredSessionOpens.get(sessionId) : null;
+    if (!held) return [];
+    deferredSessionOpens.delete(sessionId);
     if (held.timer) clearTimeout(held.timer);
 
     const out = [];
@@ -1359,10 +1512,10 @@ function createBridgeState(emitCallback, options = {}) {
     return out;
   }
 
-  function failDeferredSessionOpenOnTimeout() {
-    if (!deferredSessionOpen) return;
-    const held = deferredSessionOpen;
-    deferredSessionOpen = null;
+  function failDeferredSessionOpenOnTimeout(sessionId) {
+    const held = sessionId ? deferredSessionOpens.get(sessionId) : null;
+    if (!held) return;
+    deferredSessionOpens.delete(sessionId);
     if (held.timer) clearTimeout(held.timer);
     emit({
       jsonrpc: '2.0',
@@ -1371,6 +1524,19 @@ function createBridgeState(emitCallback, options = {}) {
         code: -32001,
         message: 'Kiro returned no model catalog for this session',
       },
+    });
+  }
+
+  function deferSessionOpen(sessionId, response, buffered = []) {
+    const existing = deferredSessionOpens.get(sessionId);
+    if (existing && existing.timer) clearTimeout(existing.timer);
+    const timer = setTimeout(() => failDeferredSessionOpenOnTimeout(sessionId), asyncConfigWaitMs);
+    if (timer.unref) timer.unref();
+    deferredSessionOpens.set(sessionId, {
+      sessionId,
+      response,
+      buffered,
+      timer,
     });
   }
 
@@ -1411,17 +1577,26 @@ function createBridgeState(emitCallback, options = {}) {
       return { forward: null };
     }
 
+    if (method === 'session/close' || method === 'session/delete') {
+      const sid = asNonEmptyString(asRecord(msg.params).sessionId);
+      if (sid) cleanupSession(sid);
+      return { forward: msg };
+    }
+
     if (method === 'session/cancel') {
       const params = asRecord(msg.params);
       const sessionId = asNonEmptyString(params.sessionId);
-      if (activePrompt && (!sessionId || activePrompt.sessionId === sessionId)) {
-        activePrompt.cancelled = true;
-        if (activePrompt.retryTimer) {
+      const targets = sessionId
+        ? (activePrompts.has(sessionId) ? [activePrompts.get(sessionId)] : [])
+        : Array.from(activePrompts.values());
+      for (const promptState of targets) {
+        promptState.cancelled = true;
+        if (promptState.retryTimer) {
           // Cancel happened during retry backoff: stop timer and immediately settle
           // Cindy's pending session/prompt with cancelled stopReason.
-          clearPromptRetryTimer(activePrompt);
-          const clientId = activePrompt.clientId;
-          activePrompt = null;
+          clearPromptRetryTimer(promptState);
+          const clientId = promptState.clientId;
+          activePrompts.delete(promptState.sessionId);
           emit({ jsonrpc: '2.0', id: clientId, result: { stopReason: 'cancelled' } });
         }
       }
@@ -1434,7 +1609,8 @@ function createBridgeState(emitCallback, options = {}) {
       const promptBlocks = Array.isArray(params.prompt)
         ? params.prompt
         : (Array.isArray(params.content) ? params.content : null);
-      if (!supportsKiroSteering || !activePrompt || !sessionId || activePrompt.sessionId !== sessionId || activePrompt.cancelled) {
+      const promptState = sessionId ? activePrompts.get(sessionId) : null;
+      if (!supportsKiroSteering || !promptState || promptState.cancelled) {
         emit({
           jsonrpc: '2.0',
           id: msg.id,
@@ -1450,16 +1626,21 @@ function createBridgeState(emitCallback, options = {}) {
         });
         return { forward: null };
       }
-      clearPromptRetryTimer(activePrompt);
+      const normalizedSteer = normalizePromptBlocks(promptBlocks, { supportsEmbeddedContext });
+      if (!normalizedSteer.ok) {
+        emit({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: normalizedSteer.message } });
+        return { forward: null };
+      }
+      clearPromptRetryTimer(promptState);
       const steerId = `kiro-acp-steer-${++internalPromptSeq}`;
       const steerKey = idKey(steerId);
-      activePrompt.pendingRequestKeys.add(steerKey);
-      activePrompt.latestRequestId = steerId;
-      activePrompt.latestRequestIdKey = steerKey;
-      activePrompt.currentRequestId = steerId;
-      activePrompt.currentRequestIdKey = steerKey;
-      activePrompt.sawLeakedToolXml = false;
-      activePrompt.streamFilter = createLeakedXmlStreamFilter();
+      promptState.pendingRequestKeys.add(steerKey);
+      promptState.latestRequestId = steerId;
+      promptState.latestRequestIdKey = steerKey;
+      promptState.currentRequestId = steerId;
+      promptState.currentRequestIdKey = steerKey;
+      promptState.sawLeakedToolXml = false;
+      promptState.streamFilter = createLeakedXmlStreamFilter();
       emit({
         jsonrpc: '2.0',
         id: msg.id,
@@ -1472,7 +1653,7 @@ function createBridgeState(emitCallback, options = {}) {
           method: 'session/prompt',
           params: {
             sessionId,
-            prompt: promptBlocks,
+            prompt: normalizedSteer.blocks,
           },
         },
       };
@@ -1481,7 +1662,15 @@ function createBridgeState(emitCallback, options = {}) {
     if (hasId && method === 'session/prompt') {
       const params = asRecord(msg.params);
       const sessionId = asNonEmptyString(params.sessionId);
-      if (sessionId && supportsKiroCompact && isCompactPromptParams(params)) {
+      const normalizedBlocks = normalizePromptBlocks(params.prompt, { supportsEmbeddedContext });
+      if (!normalizedBlocks.ok) {
+        emit({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: normalizedBlocks.message } });
+        return { forward: null };
+      }
+      const effectiveParams = normalizedBlocks.changed
+        ? { ...params, prompt: normalizedBlocks.blocks }
+        : params;
+      if (sessionId && supportsKiroCompact && isCompactPromptParams(effectiveParams)) {
         const compactReqId = `kiro-acp-compact-${++internalPromptSeq}`;
         const sessionState = ensureSession(sessionId);
         sessionState.compacting = true;
@@ -1500,15 +1689,16 @@ function createBridgeState(emitCallback, options = {}) {
         };
       }
       if (sessionId) {
-        const isV2Compact = !supportsKiroCompact && isCompactPromptParams(params);
+        const isV2Compact = !supportsKiroCompact && isCompactPromptParams(effectiveParams);
         if (isV2Compact) {
           const sessionState = ensureSession(sessionId);
           sessionState.compacting = true;
           sessionState.sawUsageDuringCompact = false;
         }
-        clearPromptRetryTimer(activePrompt);
+        const prevPrompt = activePrompts.get(sessionId);
+        if (prevPrompt) clearPromptRetryTimer(prevPrompt);
         const initialKey = idKey(msg.id);
-        activePrompt = {
+        activePrompts.set(sessionId, {
           clientId: msg.id,
           currentRequestId: msg.id,
           currentRequestIdKey: initialKey,
@@ -1516,7 +1706,7 @@ function createBridgeState(emitCallback, options = {}) {
           latestRequestIdKey: initialKey,
           pendingRequestKeys: new Set([initialKey]),
           sessionId,
-          originalParams: params,
+          originalParams: effectiveParams,
           streamFilter: createLeakedXmlStreamFilter(),
           sawLeakedToolXml: false,
           hadVisibleOutput: false,
@@ -1527,9 +1717,9 @@ function createBridgeState(emitCallback, options = {}) {
           transientRetryCount: 0,
           retryTimer: null,
           cancelled: false,
-        };
+        });
       }
-      return { forward: msg };
+      return { forward: normalizedBlocks.changed ? { ...msg, params: effectiveParams } : msg };
     }
 
     if (hasId && (method === 'session/new' || method === 'session/load' || method === 'session/resume')) {
@@ -1547,21 +1737,26 @@ function createBridgeState(emitCallback, options = {}) {
         }
         systemPromptText = sp.text;
       }
-      pendingSessionOpens.set(idKey(msg.id), {
-        method,
-        requestedSessionId: asNonEmptyString(params.sessionId),
-      });
+      const allowedSet = new Set();
       if (remoteWorkspace) {
-        allowedRemoteMcpServers.clear();
-        seenRemoteToolCalls.clear();
         const servers = Array.isArray(params.mcpServers) ? params.mcpServers : [];
         for (const srv of servers) {
           if (srv && typeof srv.name === 'string' && srv.name.trim()) {
-            allowedRemoteMcpServers.add(srv.name.trim());
+            allowedSet.add(srv.name.trim());
           }
         }
+        latestAllowedRemoteMcpServers = allowedSet;
+        const reqSid = asNonEmptyString(params.sessionId);
+        if (reqSid) allowedRemoteMcpServersBySession.set(reqSid, allowedSet);
+      }
+      pendingSessionOpens.set(idKey(msg.id), {
+        method,
+        requestedSessionId: asNonEmptyString(params.sessionId),
+        allowedRemoteServers: remoteWorkspace ? allowedSet : null,
+      });
+      if (remoteWorkspace) {
         if (typeof remoteWorkspace.writeAgentConfig === 'function') {
-          remoteWorkspace.writeAgentConfig(Array.from(allowedRemoteMcpServers), systemPromptText);
+          remoteWorkspace.writeAgentConfig(Array.from(allowedSet), systemPromptText);
         }
         const cleanParams = { ...params, cwd: remoteWorkspace.dir };
         delete cleanParams.systemPrompt;
@@ -1661,27 +1856,33 @@ function createBridgeState(emitCallback, options = {}) {
       };
     }
 
-    if (deferredSessionOpen) {
-      if (
-        msg.method === 'session/update' &&
-        msg.params &&
-        msg.params.sessionId === deferredSessionOpen.sessionId &&
-        msg.params.update &&
-        msg.params.update.sessionUpdate === 'config_option_update' &&
-        hasPopulatedModelOption(msg.params.update.configOptions)
-      ) {
-        const out = flushDeferredSessionOpen(msg.params.update.configOptions);
-        const normalizedNotifs = normalizeNotification(msg);
-        for (const item of normalizedNotifs) {
-          if (item) out.push(item);
+    if (deferredSessionOpens.size > 0 && typeof msg.method === 'string') {
+      const msgSid = asNonEmptyString(asRecord(msg.params).sessionId);
+      const held = msgSid && deferredSessionOpens.has(msgSid)
+        ? deferredSessionOpens.get(msgSid)
+        : (!msgSid && deferredSessionOpens.size === 1 ? deferredSessionOpens.values().next().value : null);
+      if (held) {
+        if (
+          msg.method === 'session/update' &&
+          msg.params &&
+          msg.params.sessionId === held.sessionId &&
+          msg.params.update &&
+          msg.params.update.sessionUpdate === 'config_option_update' &&
+          hasPopulatedModelOption(msg.params.update.configOptions)
+        ) {
+          const out = flushDeferredSessionOpen(held.sessionId, msg.params.update.configOptions);
+          const normalizedNotifs = normalizeNotification(msg);
+          for (const item of normalizedNotifs) {
+            if (item) out.push(item);
+          }
+          return { toClient: out, toAgent: [] };
         }
-        return { toClient: out, toAgent: [] };
+        if (msg.id !== undefined && msg.id !== null) {
+          return { toClient: [msg], toAgent: [] };
+        }
+        held.buffered.push(msg);
+        return { toClient: [], toAgent: [] };
       }
-      if (typeof msg.method === 'string' && msg.id !== undefined && msg.id !== null) {
-        return { toClient: [msg], toAgent: [] };
-      }
-      deferredSessionOpen.buffered.push(msg);
-      return { toClient: [], toAgent: [] };
     }
 
     // Server-to-client requests and notifications have a `method` field and
@@ -1719,7 +1920,12 @@ function createBridgeState(emitCallback, options = {}) {
 
     if (key && pendingInitializeIds.has(key)) {
       pendingInitializeIds.delete(key);
-      const kiroCaps = asRecord(asRecord(asRecord(asRecord(msg.result).agentCapabilities)._meta).kiro);
+      const agentCapsObj = asRecord(asRecord(msg.result).agentCapabilities);
+      const promptCaps = asRecord(agentCapsObj.promptCapabilities);
+      if (typeof promptCaps.embeddedContext === 'boolean') {
+        supportsEmbeddedContext = promptCaps.embeddedContext;
+      }
+      const kiroCaps = asRecord(asRecord(agentCapsObj._meta).kiro);
       const hasV3Extensions = Array.isArray(kiroCaps.extensionMethods) && kiroCaps.extensionMethods.length > 0;
       if (hasV3Extensions && kiroCaps.extensionMethods.includes('_kiro/session/compact')) {
         supportsKiroCompact = true;
@@ -1796,14 +2002,11 @@ function createBridgeState(emitCallback, options = {}) {
             configOptions: rawOpts,
           },
         };
-        const timer = setTimeout(failDeferredSessionOpenOnTimeout, asyncConfigWaitMs);
-        if (timer.unref) timer.unref();
-        deferredSessionOpen = {
-          sessionId: reqInfo.sessionId,
-          response: mergedOriginal,
-          buffered: Array.isArray(reqInfo.buffered) ? [...reqInfo.buffered] : [],
-          timer,
-        };
+        deferSessionOpen(
+          reqInfo.sessionId,
+          mergedOriginal,
+          Array.isArray(reqInfo.buffered) ? [...reqInfo.buffered] : [],
+        );
         return { toClient: [], toAgent: [] };
       }
       const normalizedOptions = applyOutboundConfigNormalization(rawOpts, reqInfo.sessionId);
@@ -1860,8 +2063,9 @@ function createBridgeState(emitCallback, options = {}) {
     }
 
     // Handle active session/prompt response (initial, steered, XML recovery, or transient retry).
-    if (key && activePrompt && (key === activePrompt.currentRequestIdKey || (activePrompt.pendingRequestKeys && activePrompt.pendingRequestKeys.has(key)))) {
-      const promptState = activePrompt;
+    const matchedPromptState = key ? findActivePromptByRequestKey(key) : null;
+    if (matchedPromptState) {
+      const promptState = matchedPromptState;
       if (promptState.pendingRequestKeys) {
         promptState.pendingRequestKeys.delete(key);
         // Drop superseded turn responses when a mid-turn steering prompt is still in flight.
@@ -1915,7 +2119,7 @@ function createBridgeState(emitCallback, options = {}) {
           if (sendAgentCallback && delayMs > 0) {
             promptState.retryTimer = setTimeout(() => {
               promptState.retryTimer = null;
-              if (activePrompt !== promptState || promptState.cancelled) return;
+              if (activePrompts.get(promptState.sessionId) !== promptState || promptState.cancelled) return;
               sendAgentCallback(retryMessage);
             }, delayMs);
             if (promptState.retryTimer.unref) promptState.retryTimer.unref();
@@ -1934,7 +2138,9 @@ function createBridgeState(emitCallback, options = {}) {
         }
         const originalClientId = promptState.clientId;
         const attemptsMade = promptState.transientRetryCount;
-        activePrompt = null;
+        if (activePrompts.get(promptState.sessionId) === promptState) {
+          activePrompts.delete(promptState.sessionId);
+        }
 
         let enriched = enrichErrorIfNeeded({ ...msg, id: originalClientId });
         if (attemptsMade > 0 && enriched.error && typeof enriched.error.message === 'string') {
@@ -2032,7 +2238,9 @@ function createBridgeState(emitCallback, options = {}) {
           },
         });
       }
-      activePrompt = null;
+      if (activePrompts.get(promptState.sessionId) === promptState) {
+        activePrompts.delete(promptState.sessionId);
+      }
       toClient.push({ ...msg, id: originalClientId });
       return { toClient, toAgent: [] };
     }
@@ -2047,6 +2255,14 @@ function createBridgeState(emitCallback, options = {}) {
 
       const result = asRecord(msg.result);
       const sessionId = asNonEmptyString(result.sessionId) || reqInfo.requestedSessionId;
+      if (remoteWorkspace && sessionId && reqInfo.allowedRemoteServers) {
+        allowedRemoteMcpServersBySession.set(sessionId, reqInfo.allowedRemoteServers);
+        while (allowedRemoteMcpServersBySession.size > MAX_TRACKED_SESSIONS) {
+          const oldest = allowedRemoteMcpServersBySession.keys().next().value;
+          if (oldest === undefined) break;
+          allowedRemoteMcpServersBySession.delete(oldest);
+        }
+      }
       const early = sessionId ? earlyConfigOptions.get(sessionId) : undefined;
       if (sessionId) earlyConfigOptions.delete(sessionId);
       if (pendingSessionOpens.size === 0 && pendingRemoteModeLocks.size === 0) earlyConfigOptions.clear();
@@ -2148,14 +2364,7 @@ function createBridgeState(emitCallback, options = {}) {
         const initialModelId = extractCurrentModelId(rawOptions, result.models);
         if (initialModelId) state.currentModelId = initialModelId;
         if (!hasPopulatedModelOption(rawOptions)) {
-          const timer = setTimeout(failDeferredSessionOpenOnTimeout, asyncConfigWaitMs);
-          if (timer.unref) timer.unref();
-          deferredSessionOpen = {
-            sessionId,
-            response: msg,
-            buffered: [],
-            timer,
-          };
+          deferSessionOpen(sessionId, msg, []);
           return { toClient: [], toAgent: [] };
         }
         const normalizedOptions = applyOutboundConfigNormalization(rawOptions, sessionId);
@@ -2172,14 +2381,7 @@ function createBridgeState(emitCallback, options = {}) {
       } else if (sessionId) {
         const state = ensureSession(sessionId);
         state.usesLegacySetModel = false;
-        const timer = setTimeout(failDeferredSessionOpenOnTimeout, asyncConfigWaitMs);
-        if (timer.unref) timer.unref();
-        deferredSessionOpen = {
-          sessionId,
-          response: msg,
-          buffered: [],
-          timer,
-        };
+        deferSessionOpen(sessionId, msg, []);
         return { toClient: [], toAgent: [] };
       }
 
@@ -2298,12 +2500,17 @@ function createBridgeState(emitCallback, options = {}) {
   }
 
   function flushAll() {
-    const out = flushDeferredSessionOpen(null);
-    if (activePrompt) {
-      clearPromptRetryTimer(activePrompt);
-      const trailing = buildTrailingFlushNotification(activePrompt);
+    const out = [];
+    for (const sid of Array.from(deferredSessionOpens.keys())) {
+      for (const item of flushDeferredSessionOpen(sid, null)) {
+        out.push(item);
+      }
+    }
+    for (const [sid, promptState] of Array.from(activePrompts.entries())) {
+      clearPromptRetryTimer(promptState);
+      const trailing = buildTrailingFlushNotification(promptState);
       if (trailing) out.push(trailing);
-      activePrompt = null;
+      activePrompts.delete(sid);
     }
     return out;
   }
@@ -2322,6 +2529,7 @@ module.exports = {
   CONTINUATION_RETRY_PROMPT_TEXT,
   DEFAULT_CONTEXT_WINDOW_FALLBACK,
   DEFAULT_RETRY_DELAYS_MS,
+  MAX_IMAGE_PROMPT_BYTES,
   MAX_SYSTEM_PROMPT_BYTES,
   MAX_TRANSIENT_RETRIES,
   RECOVERY_PROMPT_TEXT,
@@ -2346,6 +2554,7 @@ module.exports = {
   isRetryablePromptError,
   lockConfigOptionsToRemoteMode,
   normalizeModeConfigOptions,
+  normalizePromptBlocks,
   parseClientSystemPrompt,
   resolveWorktreeGitDirs,
   restoreRemoteToolFields,

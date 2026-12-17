@@ -111,11 +111,15 @@ test('engineMode persistence, decoupled activity file, and stale temp dir sweep'
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
   const oldXdg = process.env.XDG_CONFIG_HOME;
+  const oldAppData = process.env.APPDATA;
   process.env.XDG_CONFIG_HOME = tmp;
+  process.env.APPDATA = tmp;
   resolveKiro.clearResolveCache();
   t.after(() => {
     if (oldXdg === undefined) delete process.env.XDG_CONFIG_HOME;
     else process.env.XDG_CONFIG_HOME = oldXdg;
+    if (oldAppData === undefined) delete process.env.APPDATA;
+    else process.env.APPDATA = oldAppData;
     resolveKiro.clearResolveCache();
   });
 

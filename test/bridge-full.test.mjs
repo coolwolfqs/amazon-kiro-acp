@@ -246,3 +246,115 @@ test('error classification prioritizes proxy/network and retry logic respects Re
   const genericInternal = { code: -32603, message: 'Internal error' };
   assert.equal(bridge.isRetryablePromptError(genericInternal), true);
 });
+
+test('multi-session bridge isolates concurrent prompts and cleans up on session/close', () => {
+  const closedSessions = [];
+  const emitted = [];
+  const st = bridge.createBridgeState((m) => emitted.push(m), {
+    onSessionClose: (sid) => closedSessions.push(sid),
+  });
+
+  // Start two concurrent turns on distinct sessionIds.
+  st.handleClientMessage({
+    jsonrpc: '2.0', id: 101, method: 'session/prompt',
+    params: { sessionId: 'sess-A', prompt: [{ type: 'text', text: 'hello A' }] },
+  });
+  st.handleClientMessage({
+    jsonrpc: '2.0', id: 202, method: 'session/prompt',
+    params: { sessionId: 'sess-B', prompt: [{ type: 'text', text: 'hello B' }] },
+  });
+
+  // Interleaved chunks stay isolated per sessionId.
+  const cA = st.handleAgentMessage({
+    jsonrpc: '2.0', method: 'session/update',
+    params: { sessionId: 'sess-A', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Reply A' } } },
+  });
+  const cB = st.handleAgentMessage({
+    jsonrpc: '2.0', method: 'session/update',
+    params: { sessionId: 'sess-B', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Reply B' } } },
+  });
+  assert.equal(cA.toClient[0].params.update.content.text, 'Reply A');
+  assert.equal(cB.toClient[0].params.update.content.text, 'Reply B');
+
+  // Complete sess-B first without disturbing sess-A!
+  const doneB = st.handleAgentMessage({ jsonrpc: '2.0', id: 202, result: { stopReason: 'end_turn' } });
+  assert.equal(doneB.toClient.find((m) => m.id === 202).result.stopReason, 'end_turn');
+
+  const doneA = st.handleAgentMessage({ jsonrpc: '2.0', id: 101, result: { stopReason: 'end_turn' } });
+  assert.equal(doneA.toClient.find((m) => m.id === 101).result.stopReason, 'end_turn');
+
+  // session/close notifies cleanup callback.
+  st.handleClientMessage({ jsonrpc: '2.0', id: 300, method: 'session/close', params: { sessionId: 'sess-A' } });
+  assert.deepEqual(closedSessions, ['sess-A']);
+});
+
+test('v3 context breakdown emits step outputTokens delta and v2 downgrades embeddedContext & validates images', () => {
+  const emitted = [];
+  const logs = [];
+  const st = bridge.createBridgeState((m) => emitted.push(m), {
+    supportsEmbeddedContext: false,
+    logStderr: (l) => logs.push(l),
+  });
+
+  // Step 1 context breakdown establishes baseline cumulative output tokens (1000).
+  const u1 = st.handleAgentMessage({
+    jsonrpc: '2.0', method: 'session/update',
+    params: {
+      sessionId: 's1',
+      update: {
+        sessionUpdate: 'session_info_update',
+        _meta: {
+          kiro: {
+            contextUsage: { usagePercentage: 2 },
+            breakdown: { yourPrompts: { tokens: 5000 }, kiroResponses: { tokens: 1000 } },
+          },
+        },
+      },
+    },
+  });
+  assert.equal(u1.toClient[1].params.update.sessionUpdate, 'usage_update');
+  assert.equal(u1.toClient[1].params.update._meta, undefined);
+
+  // Step 2 increases kiroResponses by +450 -> emits _meta.cindy.requestUsage.outputTokens = 450 & logs modelFallback.
+  const u2 = st.handleAgentMessage({
+    jsonrpc: '2.0', method: 'session/update',
+    params: {
+      sessionId: 's1',
+      update: {
+        sessionUpdate: 'session_info_update',
+        _meta: {
+          kiro: {
+            kind: 'context_usage',
+            contextUsage: { usagePercentage: 2 },
+            breakdown: { yourPrompts: { tokens: 5000 }, kiroResponses: { tokens: 1450 } },
+            modelFallback: { fromModel: 'claude-opus-5.5', toModel: 'claude-sonnet-5.5', reason: 'capacity' },
+          },
+        },
+      },
+    },
+  });
+  assert.equal(u2.toClient[1].params.update._meta.cindy.requestUsage.outputTokens, 450);
+  assert.ok(logs.some((l) => l.includes('claude-opus-5.5 -> claude-sonnet-5.5')));
+
+  // v2 embeddedContext resource block is downgraded to plain text.
+  const downgraded = st.handleClientMessage({
+    jsonrpc: '2.0', id: 50, method: 'session/prompt',
+    params: {
+      sessionId: 's1',
+      prompt: [{ type: 'resource', resource: { uri: 'file:///demo.txt', text: 'hello world' } }],
+    },
+  });
+  assert.equal(downgraded.forward.params.prompt[0].type, 'text');
+  assert.match(downgraded.forward.params.prompt[0].text, /demo\.txt/);
+
+  // Oversized image block fails closed with -32602.
+  const badImg = st.handleClientMessage({
+    jsonrpc: '2.0', id: 51, method: 'session/prompt',
+    params: {
+      sessionId: 's1',
+      prompt: [{ type: 'image', mimeType: 'image/png', data: 'A'.repeat(18 * 1024 * 1024) }],
+    },
+  });
+  assert.equal(badImg.forward, null);
+  assert.equal(emitted.pop().error.code, -32602);
+});

@@ -24,7 +24,7 @@ test('validateAccountDir enforces absolute real directory and rejects symlinks/c
   const realDir = path.join(tmp, 'acct-real');
   fs.mkdirSync(realDir);
   const symDir = path.join(tmp, 'acct-sym');
-  fs.symlinkSync(realDir, symDir, 'dir');
+  fs.symlinkSync(realDir, symDir, process.platform === 'win32' ? 'junction' : 'dir');
   assert.equal(kiroAccount.validateAccountDir(symDir, { mustExist: true }).ok, false);
 
   const okRes = kiroAccount.validateAccountDir(realDir, { mustExist: true });

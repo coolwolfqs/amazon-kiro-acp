@@ -331,6 +331,8 @@ function run(cliPath, verifiedAccountDir) {
       : null,
     guestWorkspace: isGuestWorkspace,
     restoreTitle: mcpProxy ? (title) => mcpProxy.restoreTitle(title) : null,
+    onBuiltinToolsDiscovered: mcpProxy ? (names) => mcpProxy.updateBuiltinTools(names) : null,
+    onSessionClose: mcpProxy ? (sid) => mcpProxy.releaseSession(sid) : null,
     onRemoteViolation: () => {
       stop('SIGTERM', UNSUPPORTED_MODE_EXIT_CODE);
     },
@@ -434,7 +436,10 @@ function run(cliPath, verifiedAccountDir) {
         if ((await mcpProxyReady) !== 'failed') {
           try {
             const before = parsed.params.mcpServers;
-            parsed.params.mcpServers = await mcpProxy.register(before, { warmup: isRemoteWorkspace });
+            const sessionKey = typeof parsed.params.sessionId === 'string' && parsed.params.sessionId.trim()
+              ? parsed.params.sessionId.trim()
+              : undefined;
+            parsed.params.mcpServers = await mcpProxy.register(before, { warmup: isRemoteWorkspace, sessionKey });
             mcpModified = parsed.params.mcpServers !== before;
           } catch (e) {
             process.stderr.write(`[kiro-acp] mcp alias discovery failed, using servers as-is: ${e && e.message ? e.message : e}\n`);

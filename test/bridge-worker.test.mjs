@@ -6,6 +6,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import test from 'node:test';
 import { createRequire } from 'node:module';
+import { buildMockWorkerEnv, createMockKiroBinary } from './mock-kiro.mjs';
 
 const require = createRequire(import.meta.url);
 const pluginDir = path.resolve(import.meta.dirname, '..');
@@ -112,26 +113,24 @@ test('worker.cjs isolates usage cache across Kiro accounts', async (t) => {
   fs.writeFileSync(whoamiFile, '{"email":"acctA@example.test"}');
   fs.writeFileSync(usageFile, 'Estimated Usage | resets on 2027-01-01 | KIRO PRO\nCredits (100 of 1000 covered in plan), 10.0%\n');
 
-  const kiroBin = path.join(binDir, 'kiro-cli');
-  fs.writeFileSync(
-    kiroBin,
-    [
-      '#!/bin/sh',
-      'if [ "$1" = "--version" ]; then echo "kiro-cli 3.11.0"; exit 0; fi',
-      'if [ "$1" = "whoami" ]; then',
-      '  val=$(cat "' + whoamiFile + '")',
-      '  if [ "$val" = "SIGNED_OUT" ]; then echo "Not logged in" >&2; exit 1; fi',
-      '  echo "$val"; exit 0',
-      'fi',
-      'if [ "$1" = "chat" ]; then cat "' + usageFile + '"; exit 0; fi',
-      'exit 0',
-      '',
-    ].join('\n'),
-    { mode: 0o755 },
-  );
+  createMockKiroBinary(binDir, `
+    const fs = require('node:fs');
+    const args = process.argv.slice(2);
+    if (args[0] === '--version') { console.log('kiro-cli 3.11.1'); process.exit(0); }
+    if (args[0] === 'whoami') {
+      const val = fs.readFileSync(${JSON.stringify(whoamiFile)}, 'utf8').trim();
+      if (val === 'SIGNED_OUT') { console.error('Not logged in'); process.exit(1); }
+      console.log(val); process.exit(0);
+    }
+    if (args[0] === 'chat') {
+      process.stdout.write(fs.readFileSync(${JSON.stringify(usageFile)}, 'utf8'));
+      process.exit(0);
+    }
+    process.exit(0);
+  `);
 
   const worker = spawn(process.execPath, [path.join(pluginDir, 'node', 'worker.cjs')], {
-    env: { ...process.env, HOME: dir, XDG_CONFIG_HOME: xdgConfig, PATH: `${binDir}:/usr/bin:/bin` },
+    env: buildMockWorkerEnv(dir, binDir, xdgConfig),
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   t.after(() => { try { worker.kill('SIGKILL'); } catch {} });

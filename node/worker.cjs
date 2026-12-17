@@ -16,7 +16,9 @@
  *   - accountStatus   Cindy host provider hook for displaying signed-in identity & plan.
  */
 
+const fs = require('node:fs');
 const os = require('node:os');
+const path = require('node:path');
 const readline = require('node:readline');
 const {
   classifyModelGroup,
@@ -31,6 +33,7 @@ const {
   parseWhoami,
   readEngineMode,
   readLastActiveAt,
+  readModelCatalogCache,
   readUsageCache,
   readUsageRetryState,
   resolveKiroChoice,
@@ -68,8 +71,10 @@ const LOGIN_HEARTBEAT_MS = 10000;
 const USAGE_ACTIVE_WINDOW_MS = 30 * 60 * 1000;
 const USAGE_ACTIVE_TTL_MS = 5 * 60 * 1000;
 const USAGE_IDLE_TTL_MS = 60 * 60 * 1000;
+const USAGE_SWR_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const USAGE_RETRY_BASE_MS = 60 * 1000;
 const USAGE_RETRY_MAX_MS = 15 * 60 * 1000;
+const PROBE_DELETE_TIMEOUT_MS = 1500;
 const MAX_MODELS = 200;
 const VALID_EFFORTS = new Set(['minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 const CINDY_MODES = new Set(['default', 'acceptEdits', 'auto', 'plan']);
@@ -394,7 +399,9 @@ async function fetchCliModelCatalog(cliPath, options = {}) {
   if (!res.ok) return { models: [], defaultModel: null, contextWindows: {} };
   const parsed = parseListModelsJson(res.stdout);
   if (Object.keys(parsed.contextWindows).length > 0) {
+    const existing = readModelCatalogCache() || {};
     writeModelCatalogCache({
+      ...existing,
       updatedAt: Date.now(),
       defaultModel: parsed.defaultModel,
       contextWindows: parsed.contextWindows,
@@ -405,9 +412,11 @@ async function fetchCliModelCatalog(cliPath, options = {}) {
 
 function probeAcpSessionOnce(cliPath, options = {}) {
   return new Promise((resolve) => {
+    const startedAt = Date.now();
     let child;
     try {
-      child = spawnKiro(cliPath, ['acp'], {
+      const probeArgs = options.engine === 'v2' ? ['acp', '--agent-engine', 'v2'] : ['acp', '--agent-engine', 'v3', '--workspace-trust=untrusted'];
+      child = spawnKiro(cliPath, probeArgs, {
         stdio: ['pipe', 'pipe', 'pipe'],
         cwd: os.tmpdir(),
         env: options.env,
@@ -420,6 +429,8 @@ function probeAcpSessionOnce(cliPath, options = {}) {
         detail: String(error && error.message ? error.message : error).slice(0, 200),
         sessionResult: null,
         asyncConfigOptions: null,
+        initResult: null,
+        initMs: null,
       });
       return;
     }
@@ -456,8 +467,10 @@ function probeAcpSessionOnce(cliPath, options = {}) {
         detail: 'Timed out while reading Kiro model list.',
         sessionResult: null,
         asyncConfigOptions: null,
+        initResult: null,
+        initMs: null,
       });
-    }, MODEL_PROBE_TIMEOUT_MS);
+    }, options.timeoutMs || MODEL_PROBE_TIMEOUT_MS);
     if (timer.unref) timer.unref();
 
     child.stderr.on('data', (chunk) => {
@@ -523,6 +536,8 @@ function probeAcpSessionOnce(cliPath, options = {}) {
         detail: String(error && error.message ? error.message : error).slice(0, 200),
         sessionResult: null,
         asyncConfigOptions: null,
+        initResult: null,
+        initMs: null,
       });
     });
 
@@ -534,19 +549,30 @@ function probeAcpSessionOnce(cliPath, options = {}) {
           detail: (stderrText || `kiro-cli exited with code ${code}`).trim().slice(0, 200),
           sessionResult: null,
           asyncConfigOptions: null,
+          initResult: null,
+          initMs: null,
         });
       }
     });
 
-    const sendReq = (method, params) => {
+    const sendReq = (method, params, reqTimeoutMs) => {
       const id = nextId++;
       return new Promise((res) => {
-        pending.set(id, res);
+        let reqTimer = null;
+        const done = (val) => {
+          if (reqTimer) clearTimeout(reqTimer);
+          pending.delete(id);
+          res(val);
+        };
+        if (typeof reqTimeoutMs === 'number' && reqTimeoutMs > 0) {
+          reqTimer = setTimeout(() => done({ error: { message: 'request-timeout' } }), reqTimeoutMs);
+          if (reqTimer.unref) reqTimer.unref();
+        }
+        pending.set(id, done);
         try {
           child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
         } catch (error) {
-          pending.delete(id);
-          res({ error: { message: String(error && error.message ? error.message : error) } });
+          done({ error: { message: String(error && error.message ? error.message : error) } });
         }
       });
     };
@@ -555,8 +581,9 @@ function probeAcpSessionOnce(cliPath, options = {}) {
       const initRes = await sendReq('initialize', {
         protocolVersion: 1,
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-        clientInfo: { name: 'cindy-amazon-kiro-acp-probe', version: '1.1.0' },
+        clientInfo: { name: 'cindy-amazon-kiro-acp-probe', version: '2.1.0' },
       });
+      const initMs = Date.now() - startedAt;
       if (settled) return;
       if (initRes.error) {
         cleanupAndResolve({
@@ -565,6 +592,19 @@ function probeAcpSessionOnce(cliPath, options = {}) {
           detail: String(initRes.error.message || 'initialize failed').slice(0, 200),
           sessionResult: null,
           asyncConfigOptions: null,
+          initResult: null,
+          initMs,
+        });
+        return;
+      }
+
+      if (options.initOnly) {
+        cleanupAndResolve({
+          ok: true,
+          sessionResult: null,
+          asyncConfigOptions: null,
+          initResult: initRes.result || null,
+          initMs,
         });
         return;
       }
@@ -581,6 +621,8 @@ function probeAcpSessionOnce(cliPath, options = {}) {
           detail: String(sessRes.error.message || 'session/new failed').slice(0, 200),
           sessionResult: null,
           asyncConfigOptions: null,
+          initResult: initRes.result || null,
+          initMs,
         });
         return;
       }
@@ -599,10 +641,21 @@ function probeAcpSessionOnce(cliPath, options = {}) {
       }
       if (settled) return;
 
+      // Clean up the ephemeral probe session so ~/.kiro/sessions does not accumulate empty sessions.
+      const probeSessionId = asNonEmptyString(sessRes.result && sessRes.result.sessionId);
+      const kiroMeta = initRes.result && initRes.result.agentCapabilities && initRes.result.agentCapabilities._meta && initRes.result.agentCapabilities._meta.kiro;
+      const extMethods = Array.isArray(kiroMeta && kiroMeta.extensionMethods) ? kiroMeta.extensionMethods : [];
+      if (probeSessionId && extMethods.includes('_kiro/session/delete')) {
+        await sendReq('_kiro/session/delete', { sessionId: probeSessionId }, PROBE_DELETE_TIMEOUT_MS).catch(() => {});
+      }
+      if (settled) return;
+
       cleanupAndResolve({
         ok: true,
         sessionResult: sessRes.result,
         asyncConfigOptions,
+        initResult: initRes.result || null,
+        initMs,
       });
     })();
   });
@@ -640,8 +693,12 @@ async function listModels(params = {}) {
       }
     }
 
+    const cachedCatalogMeta = readModelCatalogCache() || {};
+    const skipAcpProbe = Boolean(params && params.catalogOnly);
     const [acpProbe, cliCatalog] = await Promise.all([
-      probeAcpSessionOnce(choice.path, { env: scope.env }),
+      skipAcpProbe
+        ? Promise.resolve({ ok: false, error: 'catalog-only', sessionResult: null, asyncConfigOptions: null })
+        : probeAcpSessionOnce(choice.path, { env: scope.env }),
       fetchCliModelCatalog(choice.path, { env: scope.env }).catch(() => ({ models: [], defaultModel: null, contextWindows: {} })),
     ]);
 
@@ -657,6 +714,22 @@ async function listModels(params = {}) {
       const models = normalizeModelsFromSessionResult(effectiveResult, catalogMap);
       const { modes, defaultMode } = extractCindyModesFromConfigOptions(effectiveResult.configOptions);
       if (models.length > 0) {
+        // Persist discovered efforts & modes so future CLI-only fallbacks retain them.
+        const effortsByModel = {};
+        for (const m of models) {
+          if (Array.isArray(m.efforts) && m.efforts.length > 0) {
+            effortsByModel[m.id] = { efforts: m.efforts, ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}) };
+          }
+        }
+        writeModelCatalogCache({
+          ...cachedCatalogMeta,
+          updatedAt: Date.now(),
+          defaultModel: cliCatalog.defaultModel || cachedCatalogMeta.defaultModel || null,
+          contextWindows: { ...(cachedCatalogMeta.contextWindows || {}), ...(cliCatalog.contextWindows || {}) },
+          modes,
+          defaultMode,
+          effortsByModel,
+        });
         return {
           ok: true,
           models,
@@ -669,22 +742,34 @@ async function listModels(params = {}) {
       }
     }
 
-    // Fallback to CLI `--list-models -f json` if ACP probe failed or returned empty.
+    // Fallback to CLI `--list-models -f json` if ACP probe failed/skipped, preserving cached efforts & modes.
     if (cliCatalog.models && cliCatalog.models.length > 0) {
+      const savedEfforts = (cachedCatalogMeta && cachedCatalogMeta.effortsByModel && typeof cachedCatalogMeta.effortsByModel === 'object')
+        ? cachedCatalogMeta.effortsByModel
+        : {};
+      const savedModes = Array.isArray(cachedCatalogMeta.modes) && cachedCatalogMeta.modes.length > 0
+        ? cachedCatalogMeta.modes
+        : ['default', 'plan'];
+      const savedDefaultMode = typeof cachedCatalogMeta.defaultMode === 'string' && savedModes.includes(cachedCatalogMeta.defaultMode)
+        ? cachedCatalogMeta.defaultMode
+        : savedModes[0];
       const models = cliCatalog.models.slice(0, MAX_MODELS).map((item) => {
         const description = formatEnrichedDescription(item.description, item);
+        const ef = savedEfforts[item.id];
         return {
           id: item.id,
           name: item.name || item.id,
           ...(description ? { description } : {}),
           group: classifyModelGroup(item.id),
+          ...(ef && Array.isArray(ef.efforts) && ef.efforts.length > 0 ? { efforts: ef.efforts } : {}),
+          ...(ef && ef.defaultEffort ? { defaultEffort: ef.defaultEffort } : {}),
         };
       });
       return {
         ok: true,
         models,
-        modes: ['default', 'plan'],
-        defaultMode: 'default',
+        modes: savedModes,
+        defaultMode: savedDefaultMode,
         contextWindows: cliCatalog.contextWindows || {},
         currentModelId: cliCatalog.defaultModel,
         ...(defaultSignedOut ? { defaultSignedOut: true } : {}),
@@ -728,7 +813,7 @@ function recordUsageBackoff(cacheDir, fingerprint, nowMs) {
   }, cacheDir);
 }
 
-async function fetchUsageInternal({ force = false, knownAccount = null, requestId = null, preview = false, env = null, cacheDir = null, scopeKey = 'default' } = {}) {
+async function fetchUsageInternal({ force = false, swr = false, knownAccount = null, requestId = null, preview = false, env = null, cacheDir = null, scopeKey = 'default' } = {}) {
   const choice = resolveKiroChoice();
   if (!choice.path) {
     return { ok: false, error: 'not-installed', usage: null, detail: null };
@@ -798,12 +883,42 @@ async function fetchUsageInternal({ force = false, knownAccount = null, requestI
     }
   }
 
+  const flightKey = `${scopeKey}|${currentFingerprint || 'anon'}`;
+
+  // Stale-While-Revalidate: return recent stale snapshot (< 24h) immediately while refreshing in background.
+  if (
+    swr &&
+    !force &&
+    sameAccount &&
+    cached.usage &&
+    typeof cached.updatedAt === 'number' &&
+    nowMs - cached.updatedAt < USAGE_SWR_MAX_AGE_MS
+  ) {
+    if (!inFlightUsage.has(flightKey)) {
+      fetchUsageInternal({
+        force: true,
+        swr: false,
+        knownAccount: account,
+        env,
+        cacheDir,
+        scopeKey,
+      }).catch(() => {});
+    }
+    return {
+      ok: true,
+      cached: true,
+      stale: true,
+      revalidating: true,
+      usage: cached.usage,
+      detail: cached.detail || null,
+    };
+  }
+
   // Progressive preview: emit last known snapshot immediately while refreshing upstream.
   if (preview && requestId !== null && sameAccount && cached.usage) {
     notify('cindy/harness-usage-preview', { requestId, usage: cached.usage });
   }
 
-  const flightKey = `${scopeKey}|${currentFingerprint || 'anon'}`;
   if (inFlightUsage.has(flightKey)) {
     return inFlightUsage.get(flightKey);
   }
@@ -871,6 +986,7 @@ async function handleUsage(params, request) {
   const preview = Boolean(request && request.cindy && request.cindy.usagePreview);
   const result = await fetchUsageInternal({
     force: retryTimedOut,
+    swr: !retryTimedOut,
     preview,
     requestId: request && request.id !== undefined ? request.id : null,
     env: scope.env,
@@ -878,6 +994,110 @@ async function handleUsage(params, request) {
     scopeKey: scope.scopeKey,
   });
   return result && result.usage ? result.usage : null;
+}
+
+function sanitizeProxyUrl(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  try {
+    const u = new URL(raw.trim());
+    return `${u.protocol}//${u.hostname}${u.port ? ':' + u.port : ''}`;
+  } catch {
+    return 'configured (unparseable)';
+  }
+}
+
+function countLocalKiroSessions() {
+  try {
+    const sessionsDir = path.join(os.homedir(), '.kiro', 'sessions');
+    if (!fs.existsSync(sessionsDir)) return 0;
+    return fs.readdirSync(sessionsDir).filter((name) => !name.startsWith('.')).length;
+  } catch {
+    return null;
+  }
+}
+
+async function handleDiagnostics() {
+  const generatedAt = Date.now();
+  const det = await detectKiro({ noCache: true });
+  const engineMode = readEngineMode();
+  const usageCache = readUsageCache();
+  const retryState = readUsageRetryState();
+  const lastActiveAt = readLastActiveAt();
+  const localSessionsCount = countLocalKiroSessions();
+
+  const proxyVars = {};
+  for (const key of ['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'https_proxy', 'http_proxy', 'all_proxy']) {
+    if (process.env[key]) {
+      const upper = key.toUpperCase();
+      if (!proxyVars[upper]) proxyVars[upper] = sanitizeProxyUrl(process.env[key]);
+    }
+  }
+
+  let v3Handshake = { ok: false, initMs: null, extensionsCount: 0, steering: false, compact: false, error: null };
+  if (det.available && det.cliPath) {
+    const probe = await probeAcpSessionOnce(det.cliPath, { initOnly: true, timeoutMs: 8000 });
+    const kiroMeta = probe.initResult && probe.initResult.agentCapabilities && probe.initResult.agentCapabilities._meta && probe.initResult.agentCapabilities._meta.kiro;
+    const ext = Array.isArray(kiroMeta && kiroMeta.extensionMethods) ? kiroMeta.extensionMethods : [];
+    v3Handshake = {
+      ok: Boolean(probe.ok),
+      initMs: typeof probe.initMs === 'number' ? probe.initMs : null,
+      extensionsCount: ext.length,
+      steering: ext.length > 0,
+      compact: ext.includes('_kiro/session/compact'),
+      error: probe.ok ? null : (probe.detail || probe.error || 'probe-failed'),
+    };
+  }
+
+  const cacheAgeSec = usageCache && typeof usageCache.updatedAt === 'number'
+    ? Math.max(0, Math.round((generatedAt - usageCache.updatedAt) / 1000))
+    : null;
+  const backoffActive = Boolean(retryState && typeof retryState.nextAllowedAt === 'number' && generatedAt < retryState.nextAllowedAt);
+
+  const checks = [
+    {
+      id: 'cli',
+      ok: Boolean(det.available),
+      summary: det.available
+        ? `kiro-cli ${det.version || 'unknown'} (${det.source || 'auto'})`
+        : `missing (${det.reason || 'not-installed'})`,
+    },
+    {
+      id: 'auth',
+      ok: Boolean(det.available && det.account && det.account.signedIn),
+      summary: det.account && det.account.signedIn
+        ? `signed-in (${det.account.provider || 'kiro'}, fp:${det.account.fingerprint || 'n/a'})`
+        : 'signed-out',
+    },
+    {
+      id: 'engine',
+      ok: v3Handshake.ok,
+      summary: v3Handshake.ok
+        ? `mode=${engineMode}, v3 init ${v3Handshake.initMs}ms, ext=${v3Handshake.extensionsCount}, steering=${v3Handshake.steering}, compact=${v3Handshake.compact}`
+        : `mode=${engineMode}, v3 init failed (${v3Handshake.error || 'n/a'})`,
+    },
+    {
+      id: 'usage',
+      ok: !backoffActive,
+      summary: `cacheAge=${cacheAgeSec === null ? 'none' : cacheAgeSec + 's'}, active=${lastActiveAt > 0 && generatedAt - lastActiveAt <= USAGE_ACTIVE_WINDOW_MS}, backoff=${backoffActive ? 'active(' + retryState.failures + ')' : 'none'}`,
+    },
+    {
+      id: 'env',
+      ok: true,
+      summary: `os=${process.platform}/${process.arch}, node=${process.version}, proxy=${Object.keys(proxyVars).length > 0 ? Object.entries(proxyVars).map(([k, v]) => `${k}=${v}`).join(',') : 'none'}, localSessions=${localSessionsCount === null ? 'n/a' : localSessionsCount}`,
+    },
+  ];
+
+  const summaryLines = [
+    `[Amazon Kiro ACP Diagnostics · ${new Date(generatedAt).toISOString()}]`,
+    ...checks.map((c) => `- ${c.ok ? 'OK' : 'WARN'} [${c.id}] ${c.summary}`),
+  ];
+
+  return {
+    ok: true,
+    generatedAt,
+    checks,
+    summaryText: summaryLines.join('\n'),
+  };
 }
 
 async function handleUsageDetail(params) {
@@ -1144,6 +1364,8 @@ async function dispatch(method, params, request) {
       return handleAccountLoginCancel(params);
     case 'cliMaintenance':
       return cliMaintenance.handle(params);
+    case 'diagnostics':
+      return handleDiagnostics();
     default: {
       const err = new Error(`Method not found: ${method}`);
       err.code = -32601;

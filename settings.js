@@ -13,17 +13,20 @@
   var latestUsage = null;
   var latestUsageError = null;
   var latestCliState = null;
+  var latestDiagReport = null;
   var busyDetect = false;
   var busyPath = false;
   var busyUsage = false;
   var busyCli = false;
   var busyEngine = false;
+  var busyDiag = false;
   var lastVisibleDetectAt = 0;
   var activeDetectReqId = null;
   var activePathReqId = null;
   var activeUsageReqId = null;
   var activeCliReqId = null;
   var activeEngineReqId = null;
+  var activeDiagReqId = null;
   var detectRetryTimer = null;
   var detectTimeoutTimer = null;
   var pathRetryTimer = null;
@@ -34,6 +37,8 @@
   var cliTimeoutTimer = null;
   var engineRetryTimer = null;
   var engineTimeoutTimer = null;
+  var diagRetryTimer = null;
+  var diagTimeoutTimer = null;
 
   var STRINGS = {
     'en': {
@@ -79,6 +84,15 @@
       engineDesc: 'Auto uses Kiro v3 engine for live context ring, /compact, mid-turn steering, and plan checklists. Switch to v2 only for legacy compatibility.',
       engineSaved: 'Engine mode saved ({mode}). Applies to new sessions.',
       engineError: 'Failed to update engine mode: {detail}',
+      diagTitle: 'Health Diagnostics',
+      diagDesc: 'Check kiro-cli version, sign-in state, v3 handshake latency, proxy settings, usage cache, and local session count. Output is sanitized for sharing.',
+      runDiag: 'Run diagnostics',
+      runningDiag: 'Diagnosing…',
+      copyDiag: 'Copy report',
+      diagCopied: 'Sanitized diagnostic report copied.',
+      diagCopyFailed: 'Could not copy automatically; select the text below.',
+      diagDone: 'Diagnostics completed ({passed}/{total} passed).',
+      diagError: 'Diagnostics failed: {detail}',
       customPathTitle: 'Custom kiro-cli Path (Optional)',
       customPathDesc: 'Leave blank for automatic detection (PATH, ~/.local/bin, Homebrew, Scoop, WinGet). Specify an absolute path if kiro-cli is installed elsewhere.',
       pathPlaceholder: 'Full path to kiro-cli executable',
@@ -147,6 +161,15 @@
       engineDesc: '自动模式优先使用 Kiro v3 引擎，完整支持实时上下文环、/compact 压缩、轮次中转向和任务清单映射；仅在兼容旧行为时切至 v2。',
       engineSaved: '引擎模式已保存（{mode}），新会话立即生效。',
       engineError: '保存引擎模式失败：{detail}',
+      diagTitle: '一键健康诊断',
+      diagDesc: '检测 kiro-cli 版本、登录态、v3 握手耗时、代理配置、余量缓存与本地会话数；报告已自动脱敏（不含邮箱、路径或密钥），可直接复制报障。',
+      runDiag: '运行诊断',
+      runningDiag: '诊断中…',
+      copyDiag: '复制脱敏报告',
+      diagCopied: '脱敏诊断报告已复制到剪贴板。',
+      diagCopyFailed: '无法自动复制，请手动选中下方报告文本复制。',
+      diagDone: '诊断完成（{passed}/{total} 项通过）。',
+      diagError: '诊断失败：{detail}',
       customPathTitle: '自定义 kiro-cli 路径（可选）',
       customPathDesc: '留空将自动从系统环境变量、~/.local/bin、Homebrew、Scoop、WinGet 等常见目录查找；如安装在其他位置可填写绝对路径。',
       pathPlaceholder: '填写 kiro-cli 可执行文件完整路径',
@@ -215,6 +238,15 @@
       engineDesc: '自動では Kiro v3 を使用し、コンテキスト表示・/compact・実行中ステアリング・計画チェックリストに対応します。互換性が必要な場合のみ v2 を選択してください。',
       engineSaved: 'エンジン設定を保存しました（{mode}）。新しいセッションから適用されます。',
       engineError: 'エンジン設定の保存に失敗しました：{detail}',
+      diagTitle: 'ヘルス診断',
+      diagDesc: 'kiro-cli バージョン、ログイン状態、v3 ハンドシェイク応答時間、プロキシ設定、キャッシュ、ローカルセッション数を診断します（個人情報・鍵は自動マスク済）。',
+      runDiag: '診断を実行',
+      runningDiag: '診断中…',
+      copyDiag: 'レポートをコピー',
+      diagCopied: 'マスク済みの診断レポートをコピーしました。',
+      diagCopyFailed: '自動コピーできませんでした。下のテキストを選択してコピーしてください。',
+      diagDone: '診断が完了しました（{passed}/{total} 項目正常）。',
+      diagError: '診断に失敗しました：{detail}',
       customPathTitle: 'カスタム kiro-cli パス（任意）',
       customPathDesc: '空欄の場合は PATH、~/.local/bin、Homebrew、Scoop、WinGet などから自動検出します。別の場所にある場合は絶対パスを指定してください。',
       pathPlaceholder: 'kiro-cli 実行ファイルのフルパス',
@@ -283,6 +315,15 @@
       engineDesc: '자동 모드는 Kiro v3 엔진으로 실시간 컨텍스트 링, /compact, 진행 중 스티어링, 작업 체크리스트를 지원합니다. 하위 호환이 필요할 때만 v2로 전환하세요.',
       engineSaved: '엔진 모드가 저장되었습니다 ({mode}). 새 세션부터 적용됩니다.',
       engineError: '엔진 모드 저장 실패: {detail}',
+      diagTitle: '상태 진단',
+      diagDesc: 'kiro-cli 버전, 로그인 상태, v3 핸드셰이크 지연, 프록시 설정, 잔액 캐시 및 로컬 세션 수를 점검합니다 (민감 정보 자동 마스킹).',
+      runDiag: '진단 실행',
+      runningDiag: '진단 중…',
+      copyDiag: '리포트 복사',
+      diagCopied: '마스킹된 진단 리포트를 복사했습니다.',
+      diagCopyFailed: '자동 복사에 실패했습니다. 아래 텍스트를 직접 선택해 복사하세요.',
+      diagDone: '진단 완료 ({passed}/{total}개 통과).',
+      diagError: '진단 실패: {detail}',
       customPathTitle: '사용자 지정 kiro-cli 경로 (선택)',
       customPathDesc: '비워 두면 PATH, ~/.local/bin, Homebrew, Scoop, WinGet 등에서 자동 감지합니다. 다른 위치에 설치된 경우 절대 경로를 입력하세요.',
       pathPlaceholder: 'kiro-cli 실행 파일의 전체 경로',
@@ -388,6 +429,9 @@
     $('t-custom-path-desc').textContent = t('customPathDesc');
     $('input-path').placeholder = t('pathPlaceholder');
     $('btn-clear-path').textContent = t('autoDetect');
+    $('t-diag-title').textContent = t('diagTitle');
+    $('t-diag-desc').textContent = t('diagDesc');
+    $('btn-copy-diag').textContent = t('copyDiag');
     $('t-guide-title').textContent = t('guideTitle');
     $('t-guide-1').textContent = t('guide1');
     $('t-guide-2').textContent = t('guide2');
@@ -427,6 +471,10 @@
     $('btn-engine-auto').disabled = busyEngine || !channel;
     $('btn-engine-v3').disabled = busyEngine || !channel;
     $('btn-engine-v2').disabled = busyEngine || !channel;
+
+    $('btn-run-diag').disabled = busyDiag || cliActive || !channel;
+    $('btn-run-diag').textContent = busyDiag ? t('runningDiag') : t('runDiag');
+    $('btn-copy-diag').hidden = !Boolean(latestDiagReport && latestDiagReport.summaryText);
 
     var signedIn = Boolean(
       latestSnapshot &&
@@ -845,6 +893,34 @@
     }, 20000);
   }
 
+  function requestDiagnostics() {
+    if (!channel) return;
+    clearTimerPair(diagRetryTimer, diagTimeoutTimer);
+    diagRetryTimer = null;
+    diagTimeoutTimer = null;
+    busyDiag = true;
+    activeDiagReqId = makeReqId();
+    setFeedback('diag-feedback', '', '');
+    renderButtons();
+
+    var payload = { type: 'diagnostics-request', reqId: activeDiagReqId };
+    var send = function () {
+      fetch('/wake').catch(function () {});
+      channel.postMessage(payload);
+    };
+    send();
+    diagRetryTimer = setInterval(send, 600);
+    diagTimeoutTimer = setTimeout(function () {
+      clearTimerPair(diagRetryTimer, diagTimeoutTimer);
+      diagRetryTimer = null;
+      diagTimeoutTimer = null;
+      busyDiag = false;
+      activeDiagReqId = null;
+      setFeedback('diag-feedback', t('timeoutErr'), 'err');
+      renderButtons();
+    }, 28000);
+  }
+
   function requestCliMaintenance(action) {
     if (!channel) return;
     clearTimerPair(cliRetryTimer, cliTimeoutTimer);
@@ -1013,6 +1089,35 @@
           activeCliReqId = null;
         }
         renderCliState();
+        return;
+      }
+
+      if (data.type === 'diagnostics-ack' && data.reqId === activeDiagReqId) {
+        clearInterval(diagRetryTimer);
+        diagRetryTimer = null;
+        return;
+      }
+
+      if (data.type === 'diagnostics-result' && data.reqId === activeDiagReqId) {
+        clearTimerPair(diagRetryTimer, diagTimeoutTimer);
+        diagRetryTimer = null;
+        diagTimeoutTimer = null;
+        busyDiag = false;
+        activeDiagReqId = null;
+        latestDiagReport = data.report || null;
+        var outEl = $('diag-output');
+        if (latestDiagReport && latestDiagReport.ok && latestDiagReport.summaryText) {
+          var checks = Array.isArray(latestDiagReport.checks) ? latestDiagReport.checks : [];
+          var passed = checks.filter(function (c) { return c && c.ok; }).length;
+          setFeedback('diag-feedback', t('diagDone', { passed: passed, total: checks.length }), passed === checks.length ? 'ok' : '');
+          outEl.hidden = false;
+          outEl.textContent = latestDiagReport.summaryText;
+        } else {
+          setFeedback('diag-feedback', t('diagError', { detail: (latestDiagReport && latestDiagReport.error) || 'error' }), 'err');
+          outEl.hidden = true;
+          outEl.textContent = '';
+        }
+        renderButtons();
       }
     });
   }
@@ -1031,6 +1136,21 @@
   $('btn-engine-auto').addEventListener('click', function () { requestEngineMode('auto'); });
   $('btn-engine-v3').addEventListener('click', function () { requestEngineMode('v3'); });
   $('btn-engine-v2').addEventListener('click', function () { requestEngineMode('v2'); });
+
+  $('btn-run-diag').addEventListener('click', function () { requestDiagnostics(); });
+  $('btn-copy-diag').addEventListener('click', async function () {
+    if (!latestDiagReport || !latestDiagReport.summaryText) return;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(latestDiagReport.summaryText);
+        setFeedback('diag-feedback', t('diagCopied'), 'ok');
+        return;
+      }
+    } catch {
+      // Fall through to manual copy hint.
+    }
+    setFeedback('diag-feedback', t('diagCopyFailed'), '');
+  });
 
   $('btn-save-path').addEventListener('click', function () {
     var val = String($('input-path').value || '').trim();

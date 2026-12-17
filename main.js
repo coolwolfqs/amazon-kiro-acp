@@ -17,6 +17,7 @@
   var CLI_CHECK_TIMEOUT_MS = 25000;
   var CLI_UPDATE_TIMEOUT_MS = 30000;
   var CLI_UPDATE_MAX_TOTAL_MS = 300000;
+  var DIAGNOSTICS_TIMEOUT_MS = 25000;
   var MODELS_MIN_INTERVAL_MS = 60000;
   var MAX_MODELS = 200;
   var VALID_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
@@ -41,6 +42,7 @@
   var inflightModels = null;
   var inflightUsage = null;
   var inflightCliMaintenance = null;
+  var inflightDiagnostics = null;
   var seenRequests = [];
 
   var channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel(CHANNEL_NAME) : null;
@@ -508,6 +510,38 @@
     return { result: result, snapshot: snapshot };
   }
 
+  async function handleDiagnosticsRequest() {
+    if (inflightDiagnostics) return inflightDiagnostics;
+    inflightDiagnostics = (async function () {
+      try {
+        var response = await cindy.node.request({
+          method: 'diagnostics',
+          params: {},
+          timeoutMs: DIAGNOSTICS_TIMEOUT_MS,
+        });
+        if (response && response.ok && response.result) {
+          return response.result;
+        }
+        return {
+          ok: false,
+          error: (response && response.message) || 'Diagnostics failed',
+          checks: [],
+          summaryText: '',
+        };
+      } catch (error) {
+        return {
+          ok: false,
+          error: String(error && error.message ? error.message : error).slice(0, 200),
+          checks: [],
+          summaryText: '',
+        };
+      }
+    })().finally(function () {
+      inflightDiagnostics = null;
+    });
+    return inflightDiagnostics;
+  }
+
   async function handleCliMaintenance(action, reqId) {
     if (inflightCliMaintenance) return inflightCliMaintenance;
     var isUpdate = action === 'update';
@@ -639,6 +673,19 @@
         channel.postMessage({ type: 'cli-maintenance-ack', reqId: data.reqId });
         if (!rememberRequest(data.reqId)) return;
         handleCliMaintenance(data.action, data.reqId);
+        return;
+      }
+
+      if (data.type === 'diagnostics-request') {
+        channel.postMessage({ type: 'diagnostics-ack', reqId: data.reqId });
+        if (!rememberRequest(data.reqId)) return;
+        handleDiagnosticsRequest().then(function (report) {
+          channel.postMessage({
+            type: 'diagnostics-result',
+            reqId: data.reqId,
+            report: report,
+          });
+        });
       }
     };
   }

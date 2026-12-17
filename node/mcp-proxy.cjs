@@ -153,8 +153,38 @@ function createMcpProxy(options = {}) {
     ? options.upstreamTimeoutMs
     : (Number.isFinite(envTimeout) && envTimeout > 0 ? envTimeout : DEFAULT_UPSTREAM_TIMEOUT_MS);
   const routes = new Map(); // token -> route
+  const sessionTokens = new Map(); // sessionKey -> Set<token>
+  const builtinTools = new Set(KIRO_BUILTIN_TOOLS);
   let server = null;
   let port = 0;
+
+  function updateBuiltinTools(names) {
+    if (!Array.isArray(names)) return 0;
+    let added = 0;
+    for (const raw of names) {
+      if (typeof raw === 'string' && raw.trim() && !builtinTools.has(raw.trim())) {
+        builtinTools.add(raw.trim());
+        added += 1;
+      }
+    }
+    return added;
+  }
+
+  function releaseSession(sessionKey) {
+    if (!sessionKey || !sessionTokens.has(sessionKey)) return 0;
+    const tokens = sessionTokens.get(sessionKey);
+    sessionTokens.delete(sessionKey);
+    let released = 0;
+    for (const token of tokens) {
+      const route = routes.get(token);
+      if (route) {
+        deleteWarmedSession(route);
+        routes.delete(token);
+        released += 1;
+      }
+    }
+    return released;
+  }
 
   function deleteWarmedSession(route) {
     if (!route || !route.warmed || !route.warmed.sessionId || route.warmed.deleted) return;
@@ -452,20 +482,31 @@ function createMcpProxy(options = {}) {
   }
 
   /**
-   * Discover tools of all HTTP servers, decide collisions, optionally retain
+   * Discover tools of all HTTP/SSE servers, decide collisions, optionally retain
    * warmed handshakes (`warmup: true`), and return the mcpServers list with
-   * proxied HTTP servers pointed at the loopback relay.
+   * proxied servers pointed at the loopback relay.
    */
   async function register(mcpServers, registerOptions = {}) {
     if (!Array.isArray(mcpServers) || mcpServers.length === 0) return mcpServers;
-    const httpServers = mcpServers.filter((s) => s && typeof s.url === 'string' && (s.type === 'http' || !s.type) && !s.command);
-    if (httpServers.length === 0) return mcpServers;
+    const remoteServers = mcpServers.filter((s) => (
+      s && typeof s.url === 'string' && (s.type === 'http' || s.type === 'sse' || !s.type) && !s.command
+    ));
+    if (remoteServers.length === 0) return mcpServers;
+
+    const sessionKey = registerOptions && typeof registerOptions.sessionKey === 'string' && registerOptions.sessionKey.trim()
+      ? registerOptions.sessionKey.trim()
+      : null;
+    if (sessionKey) {
+      releaseSession(sessionKey);
+    }
 
     const warmupEnabled = Boolean(registerOptions && registerOptions.warmup) && process.env.KIRO_ACP_MCP_WARMUP !== '0';
-    const discoveries = await Promise.all(httpServers.map((s) => discoverTools(s, { keepSession: warmupEnabled })));
+    const discoveries = await Promise.all(
+      remoteServers.map((s) => discoverTools(s, { keepSession: warmupEnabled && s.type !== 'sse' })),
+    );
     const lists = discoveries.map((d) => (d && Array.isArray(d.names) ? d.names : null));
     const counts = new Map();
-    httpServers.forEach((s, i) => {
+    remoteServers.forEach((s, i) => {
       for (const n of new Set(lists[i] || [])) counts.set(n, (counts.get(n) || 0) + 1);
     });
     const known = new Set(counts.keys());
@@ -473,17 +514,18 @@ function createMcpProxy(options = {}) {
     const summary = [];
     const rewritten = new Map();
     const usedPrefixes = new Set(Array.from(routes.values(), (r) => r.prefix));
-    httpServers.forEach((s, i) => {
+    const ownedTokens = sessionKey ? new Set() : null;
+    remoteServers.forEach((s, i) => {
       const discovery = discoveries[i];
       const names = lists[i];
       const warmed = discovery && discovery.warmed ? discovery.warmed : null;
       const collisions = new Set();
       if (names) {
-        for (const n of names) if (counts.get(n) > 1 || KIRO_BUILTIN_TOOLS.has(n)) collisions.add(n);
+        for (const n of names) if (counts.get(n) > 1 || builtinTools.has(n)) collisions.add(n);
       } else {
         // Discovery failed: alias any name already known elsewhere, decided lazily at tools/list.
         for (const n of known) collisions.add(n);
-        for (const n of KIRO_BUILTIN_TOOLS) collisions.add(n);
+        for (const n of builtinTools) collisions.add(n);
       }
       if (names && collisions.size === 0 && !warmed) return; // nothing to fix or replay: leave direct
       const basePrefix = shortServerName(s.name);
@@ -499,10 +541,14 @@ function createMcpProxy(options = {}) {
         prefix, collisions, aliases: new Map(), warmed,
       };
       setRoute(token, route);
+      if (ownedTokens) ownedTokens.add(token);
       rewritten.set(s, { ...s, url: `http://127.0.0.1:${port}/m/${token}`, headers: [] });
       const tag = warmed && collisions.size === 0 ? '(warmed)' : (names ? '' : '(undiscovered)');
       summary.push(`${s.name}${tag}: ${[...collisions].filter((n) => !names || names.includes(n)).join(',') || '-'}`);
     });
+    if (sessionKey && ownedTokens && ownedTokens.size > 0) {
+      sessionTokens.set(sessionKey, ownedTokens);
+    }
     if (summary.length) log(`[kiro-acp] mcp relay: ${summary.join(' | ')}`);
     return mcpServers.map((s) => rewritten.get(s) || s);
   }
@@ -526,11 +572,21 @@ function createMcpProxy(options = {}) {
       deleteWarmedSession(route);
     }
     routes.clear();
+    sessionTokens.clear();
     if (server) { try { server.close(); server.closeAllConnections?.(); } catch { /* ignore */ } }
     server = null;
   }
 
-  return { start, register, restoreTitle, close, get port() { return port; } };
+  return {
+    start,
+    register,
+    releaseSession,
+    restoreTitle,
+    updateBuiltinTools,
+    close,
+    get port() { return port; },
+    get builtinToolsCount() { return builtinTools.size; },
+  };
 }
 
 module.exports = { createMcpProxy, KIRO_BUILTIN_TOOLS, parseMcpBody, shortServerName };

@@ -332,6 +332,19 @@
     </section>
 
     <section class="card">
+      <div class="row">
+        <span class="title" id="t-diag-title">Health Diagnostics</span>
+        <div class="actions">
+          <button id="btn-run-diag" type="button">Run diagnostics</button>
+          <button id="btn-copy-diag" type="button" hidden>Copy report</button>
+        </div>
+      </div>
+      <p class="muted" id="t-diag-desc">Check kiro-cli version, sign-in state, v3 handshake latency, proxy settings, usage cache, and local session count. Output is sanitized for sharing.</p>
+      <p class="feedback" id="diag-feedback" hidden></p>
+      <pre class="log-box" id="diag-output" hidden></pre>
+    </section>
+
+    <section class="card">
       <div class="title" id="t-guide-title">Configuration &amp; Features</div>
       <ul class="guide-list">
         <li id="t-guide-1"></li>

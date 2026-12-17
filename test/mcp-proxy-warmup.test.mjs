@@ -137,3 +137,34 @@ test('mcp-proxy rejects oversized request bodies with HTTP 413', async (t) => {
   });
   assert.equal(res.status, 413);
 });
+
+test('mcp-proxy supports SSE servers, dynamic updateBuiltinTools, and per-session releaseSession', async (t) => {
+  const upstream = await createCountingMcpServer(['custom_builtin_tool', 'safe_tool']);
+  const proxy = createMcpProxy();
+  await proxy.start();
+  t.after(() => {
+    proxy.close();
+    upstream.srv.close();
+  });
+
+  // Dynamically add a newly discovered Kiro built-in tool name.
+  assert.equal(proxy.updateBuiltinTools(['custom_builtin_tool']), 1);
+
+  const registered = await proxy.register(
+    [{ type: 'sse', name: 'cindy_sse', url: upstream.url, headers: [] }],
+    { sessionKey: 'sess-sse-1' },
+  );
+  assert.ok(registered[0].url.startsWith('http://127.0.0.1:'), 'SSE server colliding with dynamic builtin is proxied');
+
+  const listRes = await postJson(registered[0].url, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+  assert.deepEqual(listRes.body.result.tools.map((x) => x.name), ['sse__custom_builtin_tool', 'safe_tool']);
+
+  // Releasing the session immediately tears down its route (404 afterwards).
+  assert.equal(proxy.releaseSession('sess-sse-1'), 1);
+  const afterClose = await fetch(registered[0].url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+  });
+  assert.equal(afterClose.status, 404);
+});
