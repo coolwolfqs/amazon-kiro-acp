@@ -11,6 +11,7 @@
  */
 
 const os = require('node:os');
+const { StringDecoder } = require('node:string_decoder');
 
 const CHECK_TIMEOUT_MS = 20000;
 const UPDATE_TIMEOUT_MS = 240000;
@@ -207,8 +208,10 @@ function createCliMaintenance(deps) {
       }
 
       let settled = false;
-      let stdoutBuf = '';
-      let stderrBuf = '';
+      const stdoutState = { buf: '' };
+      const stderrState = { buf: '' };
+      const stdoutDecoder = new StringDecoder('utf8');
+      const stderrDecoder = new StringDecoder('utf8');
       let lastLine = '';
 
       const finish = (outcome) => {
@@ -225,28 +228,51 @@ function createCliMaintenance(deps) {
       }, UPDATE_TIMEOUT_MS);
       if (timer.unref) timer.unref();
 
-      const feed = (buf, chunk, isErr) => {
-        const next = buf + chunk.toString('utf8');
-        const lines = next.split(/[\r\n]+/);
-        const tail = /[\r\n]$/.test(next) ? '' : (lines.pop() || '');
-        for (const l of lines) {
-          const cleaned = cleanLogLine(l);
+      const feed = (state, chunk, decoder) => {
+        const next = state.buf + decoder.write(chunk);
+        let start = 0;
+        while (start < next.length) {
+          const nl = next.indexOf('\n', start);
+          const cr = next.indexOf('\r', start);
+          let cut = -1;
+          let step = 1;
+          if (cr >= 0 && (nl === -1 || cr < nl)) {
+            if (cr === next.length - 1) break; // wait for possible \n in the next chunk
+            cut = cr;
+            step = next[cr + 1] === '\n' ? 2 : 1;
+          } else if (nl >= 0) {
+            cut = nl;
+          } else {
+            break;
+          }
+          const cleaned = cleanLogLine(next.slice(start, cut));
           if (cleaned) {
             lastLine = cleaned;
             reporter.log(cleaned);
           }
+          start = cut + step;
         }
-        return isErr ? (stderrBuf = tail) : (stdoutBuf = tail);
+        state.buf = start > 0 ? next.slice(start) : next;
+        if (state.buf.length > 8192) {
+          const cleaned = cleanLogLine(state.buf);
+          if (cleaned) {
+            lastLine = cleaned;
+            reporter.log(cleaned);
+          }
+          state.buf = '';
+        }
       };
 
-      child.stdout.on('data', (chunk) => feed(stdoutBuf, chunk, false));
-      child.stderr.on('data', (chunk) => feed(stderrBuf, chunk, true));
+      child.stdout.on('data', (chunk) => feed(stdoutState, chunk, stdoutDecoder));
+      child.stderr.on('data', (chunk) => feed(stderrState, chunk, stderrDecoder));
       child.on('error', (error) => {
         finish({ ok: false, code: -1, timedOut: false, error: String(error && error.message ? error.message : error) });
       });
       child.on('close', (code) => {
-        if (stdoutBuf.trim()) reporter.log(stdoutBuf);
-        if (stderrBuf.trim()) reporter.log(stderrBuf);
+        const stdoutTail = stdoutState.buf + stdoutDecoder.end();
+        const stderrTail = stderrState.buf + stderrDecoder.end();
+        if (stdoutTail.trim()) reporter.log(stdoutTail);
+        if (stderrTail.trim()) reporter.log(stderrTail);
         finish({ ok: code === 0, code: typeof code === 'number' ? code : -1, timedOut: false, lastLine });
       });
     });

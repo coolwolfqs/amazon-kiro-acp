@@ -85,6 +85,19 @@ test('createLeakedXmlStreamFilter preserves tilde fences and longer backtick blo
   assert.match(s2, /<tool_use_purpose>keep<\/tool_use_purpose>/);
 });
 
+test('leaked XML filter processes tag-heavy chunks linearly and preserves plain tags', () => {
+  const f = bridge.createLeakedXmlStreamFilter();
+  const chunk = '<span class="x">cell</span>'.repeat(4000);
+  const t0 = Date.now();
+  let out = '';
+  for (let i = 0; i < 5; i++) out += f.push(chunk);
+  out += f.flush();
+  const elapsed = Date.now() - t0;
+  assert.equal(out.length, chunk.length * 5);
+  assert.equal(out, chunk.repeat(5));
+  assert.ok(elapsed < 2000, `expected linear filtering, took ${elapsed}ms`);
+});
+
 test('parseUsageOutput and parseListModelsJson parse real Kiro CLI output formats', () => {
   const parsedUsage = resolveKiro.parseUsageOutput(
     'Estimated Usage | resets on 2027-01-01 | KIRO PRO\nCredits (100 of 1000 covered in plan), 10.0%\n',

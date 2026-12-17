@@ -342,12 +342,15 @@ function run(cliPath, verifiedAccountDir) {
     return msg;
   };
 
+  let stdoutBackpressured = false;
   const writeToCindy = (outgoing) => {
     try {
       const ok = process.stdout.write(JSON.stringify(restoreAliasTitles(outgoing)) + '\n');
-      if (!ok && child && child.stdout && !child.stdout.destroyed) {
+      if (!ok && !stdoutBackpressured && child && child.stdout && !child.stdout.destroyed) {
+        stdoutBackpressured = true;
         child.stdout.pause();
         process.stdout.once('drain', () => {
+          stdoutBackpressured = false;
           try { if (!child.stdout.destroyed) child.stdout.resume(); } catch { /* ignore */ }
         });
       }

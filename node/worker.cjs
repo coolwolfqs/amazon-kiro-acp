@@ -86,7 +86,7 @@ const activeLogins = new Map(); // scopeKey -> { child, cancel }
 const inFlightDetects = new Map();
 const inFlightWhoami = new Map();
 const inFlightUsage = new Map();
-let inFlightModels = null;
+const inFlightModels = new Map();
 let pathOpPending = false;
 
 function trackChild(child) {
@@ -425,6 +425,9 @@ function probeAcpSessionOnce(cliPath, options = {}) {
         env: options.env,
       });
       trackChild(child);
+      if (child && child.stdin && typeof child.stdin.on === 'function') {
+        child.stdin.on('error', () => { /* child already exited; request timers settle waiters */ });
+      }
     } catch (error) {
       resolve({
         ok: false,
@@ -452,7 +455,9 @@ function probeAcpSessionOnce(cliPath, options = {}) {
       clearTimeout(timer);
       if (asyncModelsWaiter) {
         clearTimeout(asyncModelsWaiter.timer);
+        const waiter = asyncModelsWaiter;
         asyncModelsWaiter = null;
+        try { waiter.resolve(latestAsyncConfigOptions); } catch { /* ignore */ }
       }
       if (rl) {
         try { rl.close(); } catch { /* ignore */ }
@@ -665,13 +670,20 @@ function probeAcpSessionOnce(cliPath, options = {}) {
 }
 
 async function listModels(params = {}) {
-  if (inFlightModels) return inFlightModels;
   const choice = resolveKiroChoice();
   if (!choice.path) {
     return { ok: false, error: 'not-installed', models: [], modes: ['default', 'plan'], defaultMode: 'default' };
   }
+  const flightKey = [
+    choice.path,
+    typeof params.accountDir === 'string' ? params.accountDir.trim() : '',
+    params.catalogOnly ? 'catalog' : 'full',
+    Array.isArray(params.signedInAccountDirs) ? params.signedInAccountDirs.join(',') : '',
+  ].join('|');
+  if (inFlightModels.has(flightKey)) return inFlightModels.get(flightKey);
 
-  inFlightModels = (async () => {
+  let promise;
+  promise = (async () => {
     let scope = resolveAccountScope(params, { mustExist: true });
     let defaultSignedOut = false;
 
@@ -788,10 +800,11 @@ async function listModels(params = {}) {
       defaultMode: 'default',
     };
   })().finally(() => {
-    inFlightModels = null;
+    if (inFlightModels.get(flightKey) === promise) inFlightModels.delete(flightKey);
   });
 
-  return inFlightModels;
+  inFlightModels.set(flightKey, promise);
+  return promise;
 }
 
 function getEffectiveUsageTtlMs(cache, nowMs, cacheDir) {

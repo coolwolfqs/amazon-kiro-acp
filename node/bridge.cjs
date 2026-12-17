@@ -1137,35 +1137,37 @@ function createLeakedXmlStreamFilter() {
   let atLineStart = true;
   let detected = false;
 
-  function emitPlainSpanUntilNextLt() {
-    const nextLt = buffer.indexOf('<', 1);
-    const span = nextLt === -1 ? buffer : buffer.slice(0, nextLt);
+  function emitPlainSpanUntilNextLt(startPos, len, emit) {
+    const nextLt = buffer.indexOf('<', startPos + 1);
+    const spanEnd = nextLt === -1 ? len : nextLt;
+    const span = buffer.slice(startPos, spanEnd);
     const fenceMatch = span.match(/(?:^|\n)[ \t]*(?:`{3,}|~{3,})[^\n]*\n?/);
     if (fenceMatch) {
-      const cutEnd = fenceMatch.index + fenceMatch[0].length;
-      const beforeAndFence = buffer.slice(0, cutEnd);
+      const cutEnd = startPos + fenceMatch.index + fenceMatch[0].length;
+      const beforeAndFence = buffer.slice(startPos, cutEnd);
       updateFenceTracker(beforeAndFence);
-      buffer = buffer.slice(cutEnd);
-      return beforeAndFence;
+      emit(beforeAndFence);
+      return cutEnd;
     }
     if (nextLt === -1) {
       const lastNl = span.lastIndexOf('\n');
       if (lastNl !== -1) {
         const tailPart = span.slice(lastNl + 1);
         if (/^[ \t]*(?:`{1,16}|~{1,16})[^\n]*$/.test(tailPart) && tailPart.length <= 64) {
-          const safe = span.slice(0, lastNl + 1);
+          const safeEnd = startPos + lastNl + 1;
+          const safe = buffer.slice(startPos, safeEnd);
           updateFenceTracker(safe);
-          buffer = tailPart;
-          return safe;
+          emit(safe);
+          return safeEnd;
         }
       }
       updateFenceTracker(span);
-      buffer = '';
-      return span;
+      emit(span);
+      return len;
     }
     updateFenceTracker(span);
-    buffer = buffer.slice(nextLt);
-    return span;
+    emit(span);
+    return spanEnd;
   }
 
   function updateFenceTracker(text) {
@@ -1218,26 +1220,35 @@ function createLeakedXmlStreamFilter() {
   function push(chunk) {
     if (typeof chunk !== 'string' || chunk.length === 0) return '';
     buffer += chunk;
-    let out = '';
+    const len = buffer.length;
+    let pos = 0;
+    const parts = [];
+    let partLength = 0;
+    const emit = (text) => {
+      if (!text) return;
+      parts.push(text);
+      partLength += text.length;
+    };
 
-    while (buffer.length > 0) {
+    while (pos < len) {
       if (eatNextNewline) {
-        if (buffer === '\r') break;
+        if (buffer.charCodeAt(pos) === 13 && pos + 1 === len) break;
         eatNextNewline = false;
-        if (buffer.startsWith('\r\n')) {
-          buffer = buffer.slice(2);
+        if (buffer.startsWith('\r\n', pos)) {
+          pos += 2;
           continue;
         }
-        if (buffer.startsWith('\n')) {
-          buffer = buffer.slice(1);
+        if (buffer.charCodeAt(pos) === 10) {
+          pos += 1;
           continue;
         }
       }
 
       if (activeTag) {
+        activeCloseRe.lastIndex = pos;
         const closeMatch = activeCloseRe.exec(buffer);
         if (closeMatch) {
-          buffer = buffer.slice(closeMatch.index + closeMatch[0].length);
+          pos = closeMatch.index + closeMatch[0].length;
           activeTag = null;
           activeCloseRe = null;
           activeCloseLen = 0;
@@ -1245,112 +1256,117 @@ function createLeakedXmlStreamFilter() {
           continue;
         }
         // Keep only enough tail to detect a split closing tag across chunks.
-        if (buffer.length > activeCloseLen) {
-          buffer = buffer.slice(buffer.length - activeCloseLen);
+        if (len - pos > activeCloseLen) {
+          pos = len - activeCloseLen;
         }
         break;
       }
 
       if (fenceChar) {
-        const nlIdx = buffer.indexOf('\n');
+        const nlIdx = buffer.indexOf('\n', pos);
         if (nlIdx === -1) {
+          const rest = buffer.slice(pos);
           const partialCloseRe = fenceChar === '~'
             ? /^[ \t]*~{1,16}[ \t\r]*$/
             : /^[ \t]*`{1,16}[ \t\r]*$/;
-          if (atLineStart && partialCloseRe.test(buffer)) break;
-          out += buffer;
-          updateFenceTracker(buffer);
-          buffer = '';
+          if (atLineStart && partialCloseRe.test(rest)) break;
+          emit(rest);
+          updateFenceTracker(rest);
+          pos = len;
           break;
         }
-        const line = buffer.slice(0, nlIdx + 1);
-        out += line;
+        const line = buffer.slice(pos, nlIdx + 1);
+        emit(line);
         updateFenceTracker(line);
-        buffer = buffer.slice(nlIdx + 1);
+        pos = nlIdx + 1;
         continue;
       }
 
-      const ltIdx = buffer.indexOf('<');
+      const ltIdx = buffer.indexOf('<', pos);
       if (ltIdx === -1) {
         const lastNl = buffer.lastIndexOf('\n');
-        const tailStart = lastNl === -1 ? 0 : lastNl + 1;
+        const tailStart = lastNl < pos ? pos : lastNl + 1;
         const tailPart = buffer.slice(tailStart);
-        if ((lastNl !== -1 || atLineStart) && /^[ \t]*(?:`{1,16}|~{1,16})[^\n]*$/.test(tailPart) && tailPart.length <= 64) {
-          const safe = buffer.slice(0, tailStart);
+        if ((lastNl >= pos || atLineStart) && /^[ \t]*(?:`{1,16}|~{1,16})[^\n]*$/.test(tailPart) && tailPart.length <= 64) {
+          const safe = buffer.slice(pos, tailStart);
           if (safe) {
-            out += safe;
+            emit(safe);
             updateFenceTracker(safe);
           }
-          buffer = tailPart;
+          pos = tailStart;
           break;
         }
-        out += buffer;
-        updateFenceTracker(buffer);
-        buffer = '';
+        const rest = buffer.slice(pos);
+        emit(rest);
+        updateFenceTracker(rest);
+        pos = len;
         break;
       }
 
-      if (ltIdx > 0) {
-        const prefix = buffer.slice(0, ltIdx);
+      if (ltIdx > pos) {
+        const prefix = buffer.slice(pos, ltIdx);
         const fenceMatch = prefix.match(/(?:^|\n)[ \t]*(?:`{3,}|~{3,})[^\n]*\n?/);
         if (fenceMatch) {
-          const cutEnd = fenceMatch.index + fenceMatch[0].length;
-          const beforeAndFence = buffer.slice(0, cutEnd);
-          out += beforeAndFence;
+          const cutEnd = pos + fenceMatch.index + fenceMatch[0].length;
+          const beforeAndFence = buffer.slice(pos, cutEnd);
+          emit(beforeAndFence);
           updateFenceTracker(beforeAndFence);
-          buffer = buffer.slice(cutEnd);
+          pos = cutEnd;
           continue;
         }
-        out += prefix;
+        emit(prefix);
         updateFenceTracker(prefix);
-        buffer = buffer.slice(ltIdx);
+        pos = ltIdx;
         continue;
       }
 
-      // buffer starts with '<'
-      const gtIdx = buffer.indexOf('>');
+      // buffer[pos] === '<'
+      const gtIdx = buffer.indexOf('>', pos);
       if (gtIdx === -1) {
-        if (couldBeLeakedTagPrefix(buffer)) {
+        const fragment = buffer.slice(pos);
+        if (couldBeLeakedTagPrefix(fragment)) {
           // Wait for more bytes to decide if this is a leaked tag.
           break;
         }
         // Not a leaked tag prefix; emit up to the next '<' in one pass.
-        out += emitPlainSpanUntilNextLt();
+        pos = emitPlainSpanUntilNextLt(pos, len, emit);
         continue;
       }
 
-      const candidateTag = buffer.slice(0, gtIdx + 1);
+      const candidateTag = buffer.slice(pos, gtIdx + 1);
       const openMatch = candidateTag.match(LEAKED_TAG_OPEN_RE);
       if (openMatch && openMatch.index === 0) {
         const tagName = openMatch[1].toLowerCase();
         // `<parameter` must carry `name=` so normal prose like `<parameter>` isn't stripped.
         if (tagName === 'parameter' && !/\bname\s*=/i.test(candidateTag)) {
-          out += candidateTag;
+          emit(candidateTag);
           updateFenceTracker(candidateTag);
-          buffer = buffer.slice(gtIdx + 1);
+          pos = gtIdx + 1;
           continue;
         }
         detected = true;
         activeTag = tagName;
-        activeCloseRe = new RegExp(`</${tagName}>`, 'i');
+        activeCloseRe = new RegExp(`</${tagName}>`, 'gi');
         activeCloseLen = tagName.length + 3;
-        buffer = buffer.slice(gtIdx + 1);
+        pos = gtIdx + 1;
         continue;
       }
 
       const orphanCloseMatch = candidateTag.match(LEAKED_TAG_CLOSE_ORPHAN_RE);
       if (orphanCloseMatch && orphanCloseMatch.index === 0) {
         detected = true;
-        buffer = buffer.slice(gtIdx + 1);
+        pos = gtIdx + 1;
         eatNextNewline = true;
         continue;
       }
 
       // Ordinary '<...>' text (e.g. HTML/generics/URL): emit through next '<' in one pass.
-      out += emitPlainSpanUntilNextLt();
+      pos = emitPlainSpanUntilNextLt(pos, len, emit);
     }
 
-    return out;
+    buffer = pos >= len ? '' : buffer.slice(pos);
+    if (partLength === 0) return '';
+    return parts.length === 1 ? parts[0] : parts.join('');
   }
 
   function flush() {
@@ -1410,12 +1426,34 @@ function createBridgeState(emitCallback, options = {}) {
   const seenPlanDigests = new Map();
   const activePrompts = new Map(); // sessionId -> promptState
   const deferredSessionOpens = new Map(); // sessionId -> held
+  const discardedResponseKeys = new Set(); // late responses after timeout/cleanup
+
+  function discardResponseKey(key) {
+    if (!key) return;
+    discardedResponseKeys.add(key);
+    while (discardedResponseKeys.size > 256) {
+      const oldest = discardedResponseKeys.values().next().value;
+      if (oldest === undefined) break;
+      discardedResponseKeys.delete(oldest);
+    }
+  }
 
   function getAllowedRemoteServersForSession(sessionId) {
-    if (sessionId && allowedRemoteMcpServersBySession.has(sessionId)) {
-      return allowedRemoteMcpServersBySession.get(sessionId);
+    if (sessionId) {
+      // Fail closed: a known session must have its own allowlist entry.
+      return allowedRemoteMcpServersBySession.get(sessionId) || new Set();
     }
     return latestAllowedRemoteMcpServers;
+  }
+
+  function isConfigOptionUpdateNotification(msg) {
+    return Boolean(
+      msg &&
+      msg.method === 'session/update' &&
+      msg.params &&
+      msg.params.update &&
+      msg.params.update.sessionUpdate === 'config_option_update',
+    );
   }
 
   function findActivePromptByRequestKey(key) {
@@ -1439,6 +1477,37 @@ function createBridgeState(emitCallback, options = {}) {
     if (deferred) {
       if (deferred.timer) clearTimeout(deferred.timer);
       deferredSessionOpens.delete(sessionId);
+    }
+    for (const [key, reqInfo] of pendingSessionOpens) {
+      if (reqInfo && reqInfo.requestedSessionId === sessionId) {
+        discardResponseKey(key);
+        pendingSessionOpens.delete(key);
+      }
+    }
+    for (const [key, reqInfo] of pendingSetModels) {
+      if (reqInfo && reqInfo.sessionId === sessionId) {
+        discardResponseKey(key);
+        pendingSetModels.delete(key);
+      }
+    }
+    for (const [key, reqInfo] of pendingSetConfigs) {
+      if (reqInfo && reqInfo.sessionId === sessionId) {
+        discardResponseKey(key);
+        pendingSetConfigs.delete(key);
+      }
+    }
+    for (const [key, reqInfo] of pendingCompacts) {
+      if (reqInfo && reqInfo.sessionId === sessionId) {
+        discardResponseKey(key);
+        pendingCompacts.delete(key);
+      }
+    }
+    for (const [key, reqInfo] of pendingRemoteModeLocks) {
+      if (reqInfo && reqInfo.sessionId === sessionId) {
+        if (reqInfo.timer) clearTimeout(reqInfo.timer);
+        discardResponseKey(key);
+        pendingRemoteModeLocks.delete(key);
+      }
     }
     sessions.delete(sessionId);
     allowedRemoteMcpServersBySession.delete(sessionId);
@@ -1494,24 +1563,39 @@ function createBridgeState(emitCallback, options = {}) {
   function ensureSession(sessionId) {
     if (!sessionId) return null;
     let state = sessions.get(sessionId);
-    if (!state) {
-      state = {
-        modelOption: null,
-        usesLegacySetModel: false,
-        modeDefaultIsVibe: false,
-        remoteLocked: false,
-        currentModelId: null,
-        lastUsage: null,
-        lastCumulativeOutputTokens: null,
-        compacting: false,
-        sawUsageDuringCompact: false,
-      };
+    if (state) {
+      // Refresh LRU order on access without allocating new state.
+      sessions.delete(sessionId);
       sessions.set(sessionId, state);
-      while (sessions.size > MAX_TRACKED_SESSIONS) {
-        const oldest = sessions.keys().next().value;
-        if (oldest === undefined) break;
-        sessions.delete(oldest);
+      return state;
+    }
+    state = {
+      modelOption: null,
+      usesLegacySetModel: false,
+      modeDefaultIsVibe: false,
+      remoteLocked: false,
+      currentModelId: null,
+      lastUsage: null,
+      lastCumulativeOutputTokens: null,
+      compacting: false,
+      sawUsageDuringCompact: false,
+    };
+    sessions.set(sessionId, state);
+    while (sessions.size > MAX_TRACKED_SESSIONS) {
+      let evictKey = null;
+      for (const candidateKey of sessions.keys()) {
+        if (candidateKey === sessionId) continue;
+        if (activePrompts.has(candidateKey) || deferredSessionOpens.has(candidateKey)) continue;
+        const candidate = sessions.get(candidateKey);
+        if (candidate && candidate.compacting) continue;
+        evictKey = candidateKey;
+        break;
       }
+      if (evictKey === null) break;
+      sessions.delete(evictKey);
+      allowedRemoteMcpServersBySession.delete(evictKey);
+      seenPlanDigests.delete(evictKey);
+      earlyConfigOptions.delete(evictKey);
     }
     return state;
   }
@@ -1908,6 +1992,7 @@ function createBridgeState(emitCallback, options = {}) {
 
     out.push(response);
     for (const buffered of held.buffered) {
+      if (isConfigOptionUpdateNotification(buffered)) continue;
       const normalizedList = normalizeNotification(buffered);
       for (const item of normalizedList) {
         if (item) out.push(item);
@@ -2463,6 +2548,10 @@ function createBridgeState(emitCallback, options = {}) {
 
     const hasId = msg.id !== undefined && msg.id !== null;
     const key = hasId ? idKey(msg.id) : null;
+    if (key && discardedResponseKeys.has(key)) {
+      discardedResponseKeys.delete(key);
+      return { toClient: [], toAgent: [] };
+    }
 
     if (key && pendingInitializeIds.has(key)) {
       pendingInitializeIds.delete(key);
@@ -2527,6 +2616,7 @@ function createBridgeState(emitCallback, options = {}) {
 
     if (key && pendingRemoteModeLocks.has(key)) {
       const reqInfo = pendingRemoteModeLocks.get(key);
+      if (reqInfo.timer) clearTimeout(reqInfo.timer);
       pendingRemoteModeLocks.delete(key);
       if (msg.error) {
         const errMsg = `Failed to activate isolated remote workspace agent (${REMOTE_AGENT_NAME}): ${msg.error.message || 'unknown error'}`;
@@ -2583,6 +2673,7 @@ function createBridgeState(emitCallback, options = {}) {
         hostToolsOnlyAck: Boolean(reqInfo.hostToolsOnlyAck),
       })];
       for (const buffered of reqInfo.buffered || []) {
+        if (isConfigOptionUpdateNotification(buffered)) continue;
         const normalizedList = normalizeNotification(buffered);
         for (const item of normalizedList) {
           if (item) toClient.push(item);
@@ -2849,6 +2940,12 @@ function createBridgeState(emitCallback, options = {}) {
           },
         });
       }
+      if (promptState.pendingRequestKeys && promptState.pendingRequestKeys.size > 0) {
+        for (const leftoverKey of promptState.pendingRequestKeys) {
+          if (leftoverKey !== key) discardResponseKey(leftoverKey);
+        }
+        promptState.pendingRequestKeys.clear();
+      }
       if (activePrompts.get(promptState.sessionId) === promptState) {
         activePrompts.delete(promptState.sessionId);
       }
@@ -2861,6 +2958,7 @@ function createBridgeState(emitCallback, options = {}) {
       pendingSessionOpens.delete(key);
 
       if (msg.error) {
+        if (reqInfo.requestedSessionId) allowedRemoteMcpServersBySession.delete(reqInfo.requestedSessionId);
         return { toClient: [enrichAndNotify(msg, { method: reqInfo.method })], toAgent: [] };
       }
 
@@ -2868,11 +2966,6 @@ function createBridgeState(emitCallback, options = {}) {
       const sessionId = asNonEmptyString(result.sessionId) || reqInfo.requestedSessionId;
       if (remoteWorkspace && sessionId && reqInfo.allowedRemoteServers) {
         allowedRemoteMcpServersBySession.set(sessionId, reqInfo.allowedRemoteServers);
-        while (allowedRemoteMcpServersBySession.size > MAX_TRACKED_SESSIONS) {
-          const oldest = allowedRemoteMcpServersBySession.keys().next().value;
-          if (oldest === undefined) break;
-          allowedRemoteMcpServersBySession.delete(oldest);
-        }
       }
       const early = sessionId ? earlyConfigOptions.get(sessionId) : undefined;
       if (sessionId) earlyConfigOptions.delete(sessionId);
@@ -2919,7 +3012,21 @@ function createBridgeState(emitCallback, options = {}) {
         if (initialModelId) state.currentModelId = initialModelId;
 
         const lockReqId = `kiro-acp-remote-lock-${++internalPromptSeq}`;
-        pendingRemoteModeLocks.set(idKey(lockReqId), {
+        const lockKey = idKey(lockReqId);
+        const lockTimeoutMs = Math.max(asyncConfigWaitMs, 5000);
+        const lockTimer = setTimeout(() => {
+          const pending = pendingRemoteModeLocks.get(lockKey);
+          if (!pending) return;
+          pendingRemoteModeLocks.delete(lockKey);
+          discardResponseKey(lockKey);
+          emit(enrichAndNotify({
+            jsonrpc: '2.0',
+            id: pending.originalResponse.id,
+            error: { code: -32001, message: 'Timed out activating isolated remote workspace mode.' },
+          }, { method: pending.method }));
+        }, lockTimeoutMs);
+        if (lockTimer.unref) lockTimer.unref();
+        pendingRemoteModeLocks.set(lockKey, {
           sessionId,
           method: reqInfo.method,
           contextSnapshotId: reqInfo.contextSnapshotId || null,
@@ -2933,6 +3040,7 @@ function createBridgeState(emitCallback, options = {}) {
           },
           latestConfigOptions: hasPopulatedModelOption(baseRemoteOptions) ? baseRemoteOptions : null,
           buffered: [],
+          timer: lockTimer,
         });
         return {
           toClient: [],

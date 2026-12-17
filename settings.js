@@ -4,6 +4,8 @@
   var CHANNEL_NAME = 'amazon-kiro-acp';
   var HARNESS_ID = 'kiro';
   var VISIBILITY_COOLDOWN_MS = 30000;
+  var DETECT_REQUEST_TIMEOUT_MS = 30000;
+  var USAGE_REQUEST_TIMEOUT_MS = 65000;
   var channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel(CHANNEL_NAME) : null;
 
   var hostLocale = 'en';
@@ -751,8 +753,8 @@
     var acct = det.account || {};
     var modelsCount = typeof latestSnapshot.modelsCount === 'number' ? latestSnapshot.modelsCount : 0;
 
-    if (latestSnapshot.usage) {
-      latestUsage = latestSnapshot.usage;
+    if (Object.prototype.hasOwnProperty.call(latestSnapshot, 'usage')) {
+      latestUsage = latestSnapshot.usage || null;
       latestUsageError = latestSnapshot.usageError || null;
     }
     if (latestSnapshot.cliState && !latestCliState) {
@@ -864,7 +866,7 @@
       renderButtons();
       $('status-detail').hidden = false;
       $('status-detail').textContent = t('timeoutErr');
-    }, 20000);
+    }, DETECT_REQUEST_TIMEOUT_MS);
   }
 
   function requestUsage(force) {
@@ -891,7 +893,7 @@
       activeUsageReqId = null;
       latestUsageError = t('timeoutErr');
       renderUsage();
-    }, 20000);
+    }, USAGE_REQUEST_TIMEOUT_MS);
   }
 
   function requestPathChange(op, value) {
@@ -1066,7 +1068,8 @@
       }
 
       if (data.type === 'detect-result' && data.snapshot) {
-        if (data.reqId && data.reqId === activeDetectReqId) {
+        if (data.reqId && data.reqId !== activeDetectReqId) return;
+        if (data.reqId) {
           clearTimerPair(detectRetryTimer, detectTimeoutTimer);
           detectRetryTimer = null;
           detectTimeoutTimer = null;
@@ -1094,7 +1097,8 @@
       }
 
       if (data.type === 'usage-result') {
-        if (data.reqId && data.reqId === activeUsageReqId) {
+        if (data.reqId && data.reqId !== activeUsageReqId) return;
+        if (data.reqId) {
           clearTimerPair(usageRetryTimer, usageTimeoutTimer);
           usageRetryTimer = null;
           usageTimeoutTimer = null;

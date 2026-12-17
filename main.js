@@ -44,6 +44,9 @@
   var inflightCliMaintenance = null;
   var inflightDiagnostics = null;
   var seenRequests = [];
+  var detectEpoch = 0;
+  var saveQueue = Promise.resolve();
+  var publishQueue = Promise.resolve();
 
   var channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel(CHANNEL_NAME) : null;
 
@@ -184,7 +187,6 @@
   function buildSnapshot() {
     return {
       detection: lastDetection,
-      models: lastModels,
       modelsCount: lastModels.length,
       modelsUpdatedAt: lastModelsAt,
       modelsError: lastModelsError,
@@ -264,24 +266,23 @@
   }
 
   async function saveCachedState() {
-    try {
-      await fetch('/kv', {
-        method: 'PUT',
-        body: JSON.stringify({
-          cacheVersion: KV_CACHE_VERSION,
-          models: lastModels,
-          modelsUpdatedAt: lastModelsAt,
-          modes: lastModes,
-          defaultMode: lastDefaultMode,
-          usage: lastUsage,
-        }),
-      });
-    } catch {
+    var body = JSON.stringify({
+      cacheVersion: KV_CACHE_VERSION,
+      models: lastModels,
+      modelsUpdatedAt: lastModelsAt,
+      modes: lastModes,
+      defaultMode: lastDefaultMode,
+      usage: lastUsage,
+    });
+    saveQueue = saveQueue.then(function () {
+      return fetch('/kv', { method: 'PUT', body: body });
+    }).catch(function () {
       // Ignore KV write failures.
-    }
+    });
+    return saveQueue;
   }
 
-  async function publishHarness() {
+  function buildHarnessEntry() {
     if (!lastDetection) return null;
     var entry;
     if (lastDetection.available) {
@@ -310,27 +311,36 @@
         message: localizedUnavailableMessage(lastDetection.reason || 'not-installed'),
       };
     }
+    return entry;
+  }
 
-    try {
-      var res = await fetch('/harnesses', {
-        method: 'PUT',
-        body: JSON.stringify({ harnesses: [entry] }),
-      });
+  function publishHarness() {
+    var entry = buildHarnessEntry();
+    if (!entry) return Promise.resolve(null);
+    var payload = JSON.stringify({ harnesses: [entry] });
+    publishQueue = publishQueue.then(function () {
+      return fetch('/harnesses', { method: 'PUT', body: payload });
+    }).then(function (res) {
       if (res.ok) {
         lastPublish = { ok: true, status: res.status };
       } else {
-        var text = await res.text().catch(function () { return ''; });
-        lastPublish = { ok: false, status: res.status, error: text.slice(0, 200) };
+        return res.text().catch(function () { return ''; }).then(function (text) {
+          lastPublish = { ok: false, status: res.status, error: text.slice(0, 200) };
+        });
       }
-    } catch (error) {
+    }).catch(function (error) {
       lastPublish = { ok: false, error: String(error && error.message ? error.message : error).slice(0, 200) };
-    }
-    return lastPublish;
+    }).then(function () {
+      return lastPublish;
+    });
+    return publishQueue;
   }
 
-  async function runDetect() {
-    if (inflightDetect) return inflightDetect;
-    inflightDetect = (async function () {
+  async function runDetect(force) {
+    if (inflightDetect && !force) return inflightDetect;
+    var epoch = ++detectEpoch;
+    var promise = (async function () {
+      var detected;
       try {
         var response = await cindy.node.request({
           method: 'detect',
@@ -338,7 +348,7 @@
           timeoutMs: DETECT_TIMEOUT_MS,
         });
         if (!response || !response.ok) {
-          lastDetection = {
+          detected = {
             available: false,
             reason: 'exec-failed',
             cliPath: null,
@@ -349,10 +359,10 @@
             account: { signedIn: false },
           };
         } else {
-          lastDetection = response.result;
+          detected = response.result;
         }
       } catch (error) {
-        lastDetection = {
+        detected = {
           available: false,
           reason: 'exec-failed',
           cliPath: null,
@@ -363,13 +373,16 @@
           account: { signedIn: false },
         };
       }
+      if (epoch !== detectEpoch) return buildSnapshot();
+      lastDetection = detected;
       lastCheckedAt = Date.now();
       await publishHarness();
       return buildSnapshot();
     })().finally(function () {
-      inflightDetect = null;
+      if (inflightDetect === promise) inflightDetect = null;
     });
-    return inflightDetect;
+    inflightDetect = promise;
+    return promise;
   }
 
   async function refreshModels(mode) {
@@ -378,7 +391,12 @@
     if (mode === 'if-stale' && lastModels.length > 0 && Date.now() - lastModelsAt < MODELS_MIN_INTERVAL_MS) {
       return;
     }
-    if (inflightModels) return inflightModels;
+    if (inflightModels) {
+      if (mode !== 'force') return inflightModels;
+      return inflightModels.catch(function () { return null; }).then(function () {
+        return refreshModels('force');
+      });
+    }
 
     inflightModels = (async function () {
       try {
@@ -425,7 +443,12 @@
       lastUsageError = null;
       return null;
     }
-    if (inflightUsage && !force) return inflightUsage;
+    if (inflightUsage) {
+      if (!force) return inflightUsage;
+      return inflightUsage.catch(function () { return null; }).then(function () {
+        return refreshUsage(true);
+      });
+    }
     inflightUsage = (async function () {
       try {
         var reqParams = { force: Boolean(force) };
@@ -491,7 +514,7 @@
 
     var snapshot = null;
     if (result && result.ok) {
-      snapshot = await runDetect();
+      snapshot = await runDetect(true);
       refreshModels('force');
       refreshUsage(false).then(function () { broadcastUsage(); });
     }
@@ -512,7 +535,7 @@
     } catch (error) {
       result = { ok: false, error: 'worker-error', detail: String(error && error.message ? error.message : error) };
     }
-    var snapshot = result && result.ok ? await runDetect() : buildSnapshot();
+    var snapshot = result && result.ok ? await runDetect(true) : buildSnapshot();
     return { result: result, snapshot: snapshot };
   }
 
@@ -533,7 +556,7 @@
     } catch (error) {
       result = { ok: false, error: 'worker-error', detail: String(error && error.message ? error.message : error) };
     }
-    var snapshot = result && result.ok ? await runDetect() : buildSnapshot();
+    var snapshot = result && result.ok ? await runDetect(true) : buildSnapshot();
     return { result: result, snapshot: snapshot };
   }
 
@@ -612,7 +635,7 @@
       broadcastCliState(reqId);
 
       if (isUpdate && result && result.ok && (result.state === 'installed' || result.state === 'current')) {
-        await runDetect();
+        await runDetect(true);
         await refreshModels('force');
         broadcastSnapshot();
       }
@@ -748,7 +771,7 @@
       if (message.type === 'event' && message.name === 'node-notification') {
         if (message.method === 'account-ready') {
           stateLoaded
-            .then(runDetect)
+            .then(function () { return runDetect(true); })
             .then(function () { return refreshModels('force'); })
             .then(function () { broadcastSnapshot(); });
           return;

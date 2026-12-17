@@ -103,6 +103,12 @@ test('main.js publishes standaloneProvider capabilities, guestWorkspace, hostToo
   assert.equal(latest.accounts.methods[0].label, 'Google 账号（Kiro）');
   assert.equal(latest.accounts.methods[3].id, 'kiro-iam-idc');
 
+  // Settings usage timeout must exceed main.js USAGE_TIMEOUT_MS so a slow /usage probe is not cut off early.
+  const settingsSource = fs.readFileSync(path.join(pluginDir, 'settings.js'), 'utf8');
+  assert.match(settingsSource, /var USAGE_REQUEST_TIMEOUT_MS = 65000;/);
+  const mainUsageTimeout = Number((source.match(/var USAGE_TIMEOUT_MS = (\d+);/) || [])[1]);
+  assert.ok(mainUsageTimeout > 0 && mainUsageTimeout < 65000);
+
   // Verify cli-progress host notification forwards to BroadcastChannel.
   assert.equal(typeof hostMessageListener, 'function');
   hostMessageListener({

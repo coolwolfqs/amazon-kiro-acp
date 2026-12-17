@@ -2,7 +2,7 @@
 
 Run Cindy tasks with the locally installed Amazon Kiro CLI (`kiro-cli`) over the Agent Client Protocol (ACP).
 
-## Key Features (v2.2.1)
+## Key Features (v2.2.2)
 
 - **Multi-Account Pool & Enterprise Pro Sign-In**: Add and manage isolated Kiro accounts (Google, GitHub, AWS Builder ID, and AWS IAM Identity Center Pro with optional start URL/region configuration) under **Settings → Model Providers → Amazon Kiro**. Each account uses a strictly isolated `--cindy-account-dir` with pre- and post-auth isolation verification (fail-closed exit code `77`, never falls back to default credentials).
 - **Remote, Cross-Account Guest & Host-Tools-Only App Modes**:
@@ -21,6 +21,7 @@ Run Cindy tasks with the locally installed Amazon Kiro CLI (`kiro-cli`) over the
   - Streaming leaked-XML tool-tag filter (preserving `` ``` `` and `~~~` fences) with single-shot recovery and jittered transient error retry (`Retry-After` aware).
 - **Quota Sync, Diagnostics & Cross-Platform Support**:
   - Parallel `--version` + `whoami` detection, in-flight request coalescing, active 5-min / idle 60-min SWR caching (`cindy/harness-usage-preview`), one-click sanitized health diagnostics, and in-place `kiro-cli` updates.
+  - Linear incremental scanning for streamed XML / SSE / update logs, extra binary-dir short caching, per-account/mode `listModels` concurrency isolation, and settings/main wait budgets covering slow `/usage` probes.
   - Safe Windows `.cmd`/`.bat` execution, process-group cleanup, expanded macOS/Windows/Linux binary discovery, 3-OS GitHub Actions CI, and complete English / Chinese / Japanese / Korean UI.
 
 ## Setup

@@ -22,6 +22,7 @@ const ANSI_RE = /\u001b\[[0-9;]*[A-Za-z]/g;
 
 let lastTouchedActiveMs = 0;
 let resolveCache = null;
+let extraBinDirsCache = null;
 
 function getConfigDir() {
   if (process.platform === 'win32') {
@@ -92,7 +93,7 @@ function writeJsonFileAtomic(filePath, data) {
   fs.mkdirSync(dir, { recursive: true });
   const temp = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString('hex')}.tmp`;
   try {
-    fs.writeFileSync(temp, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
+    fs.writeFileSync(temp, JSON.stringify(data) + '\n', { mode: 0o600 });
     renameWithRetrySync(temp, filePath);
   } catch (error) {
     try { fs.rmSync(temp, { force: true }); } catch { /* ignore */ }
@@ -105,7 +106,7 @@ async function writeJsonFileAtomicAsync(filePath, data) {
   await fs.promises.mkdir(dir, { recursive: true });
   const temp = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString('hex')}.tmp`;
   try {
-    await fs.promises.writeFile(temp, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
+    await fs.promises.writeFile(temp, JSON.stringify(data) + '\n', { mode: 0o600 });
     await fs.promises.rename(temp, filePath);
   } catch (error) {
     try { await fs.promises.rm(temp, { force: true }); } catch { /* ignore */ }
@@ -370,12 +371,26 @@ function collectVersionManagerBins(home) {
 }
 
 function getExtraBinDirs(platform = process.platform, home = os.homedir(), env = process.env) {
+  const cacheKey = [
+    platform,
+    home,
+    env.NVM_DIR || '',
+    env.LOCALAPPDATA || '',
+    env.APPDATA || '',
+    env.ProgramFiles || '',
+    env.ProgramData || '',
+  ].join('\0');
+  const now = Date.now();
+  if (extraBinDirsCache && extraBinDirsCache.key === cacheKey && now - extraBinDirsCache.at < 30000) {
+    return extraBinDirsCache.value;
+  }
+  let result;
   if (platform === 'win32') {
     const localAppData = env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
     const appData = env.APPDATA || path.join(home, 'AppData', 'Roaming');
     const programFiles = env.ProgramFiles || 'C:\\Program Files';
     const programData = env.ProgramData || 'C:\\ProgramData';
-    return [
+    result = [
       path.join(localAppData, 'Programs', 'Kiro', 'bin'),
       path.join(localAppData, 'Programs', 'kiro-cli', 'bin'),
       path.join(localAppData, 'Microsoft', 'WinGet', 'Links'),
@@ -388,8 +403,10 @@ function getExtraBinDirs(platform = process.platform, home = os.homedir(), env =
       path.join(home, '.local', 'bin'),
       path.join(home, '.cargo', 'bin'),
     ];
+    extraBinDirsCache = { key: cacheKey, at: now, value: result };
+    return result;
   }
-  return [
+  result = [
     path.join(home, '.local', 'bin'),
     path.join(home, 'bin'),
     '/opt/homebrew/bin',
@@ -408,6 +425,8 @@ function getExtraBinDirs(platform = process.platform, home = os.homedir(), env =
     ...collectVersionManagerBins(home),
     '/usr/bin',
   ];
+  extraBinDirsCache = { key: cacheKey, at: now, value: result };
+  return result;
 }
 
 function buildChildEnv(cliPath, extraEnv) {

@@ -140,6 +140,13 @@ test('guest workspace rejects session/list and remote workspace validates system
   assert.equal(bridge.isAllowedRemoteToolCall({ title: 'Tool Load', rawInput: {} }, new Set(['cindy_exec'])), false);
   assert.equal(bridge.isAllowedRemoteToolCall({ title: 'Tool Load', rawInput: { id: 'tool::cindy_exec::Read' } }, new Set(['cindy_exec'])), true);
 
+  // Register the session allowlist for s1 via a remote session/load request.
+  st.handleClientMessage({
+    jsonrpc: '2.0',
+    id: 30,
+    method: 'session/load',
+    params: { sessionId: 's1', cwd: '/x', mcpServers: [{ name: 'cindy_exec' }] },
+  });
   // Aliased @cindy_exec/exec__Glob restores title BEFORE kind lookup.
   const okUpdate = st.handleAgentMessage({
     jsonrpc: '2.0',
@@ -163,6 +170,36 @@ test('guest workspace rejects session/list and remote workspace validates system
   });
   assert.equal(badUpdate.toClient.length, 0);
   assert.equal(violations, 1);
+
+  // Unknown session ids fail closed instead of borrowing another session's allowlist.
+  const otherUpdate = st.handleAgentMessage({
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: {
+      sessionId: 'unknown-session',
+      update: { sessionUpdate: 'tool_call', toolCallId: 'c3', title: '@cindy_exec/exec__Glob' },
+    },
+  });
+  assert.equal(otherUpdate.toClient.length, 0);
+  assert.equal(violations, 2);
+});
+
+test('steering response arriving before the original prompt drops the late duplicate', () => {
+  const st = bridge.createBridgeState(() => {}, { supportsKiroSteering: true });
+  st.handleClientMessage({
+    jsonrpc: '2.0', id: 20, method: 'session/prompt',
+    params: { sessionId: 's-steer', prompt: [{ type: 'text', text: 'first' }] },
+  });
+  const steer = st.handleClientMessage({
+    jsonrpc: '2.0', id: 21, method: '_session/steering',
+    params: { sessionId: 's-steer', prompt: [{ type: 'text', text: 'second' }] },
+  });
+  const steerId = steer.forward.id;
+  const latestFirst = st.handleAgentMessage({ jsonrpc: '2.0', id: steerId, result: { stopReason: 'end_turn' } });
+  assert.equal(latestFirst.toClient.length, 1);
+  assert.equal(latestFirst.toClient[0].id, 20);
+  const lateOriginal = st.handleAgentMessage({ jsonrpc: '2.0', id: 20, result: { stopReason: 'cancelled' } });
+  assert.equal(lateOriginal.toClient.length, 0);
 });
 
 test('todo_list maps to deduplicated ACP plan entries', () => {

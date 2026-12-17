@@ -429,10 +429,11 @@ function createMcpProxy(options = {}) {
         let buf = '';
         for await (const chunk of upstream.body) {
           buf += decoder.decode(chunk, { stream: true });
+          let start = 0;
           let i;
-          while ((i = buf.indexOf('\n')) >= 0) {
-            let line = buf.slice(0, i + 1);
-            buf = buf.slice(i + 1);
+          while ((i = buf.indexOf('\n', start)) >= 0) {
+            let line = buf.slice(start, i + 1);
+            start = i + 1;
             if (line.startsWith('data:')) {
               const raw = line.slice(5).trim();
               try { line = `data: ${JSON.stringify(rewriteOutgoing(route, JSON.parse(raw)))}\n`; } catch { /* keep */ }
@@ -440,6 +441,7 @@ function createMcpProxy(options = {}) {
             const ok = await writeStreamChunk(res, line);
             if (!ok) return;
           }
+          if (start > 0) buf = buf.slice(start);
         }
         if (buf) await writeStreamChunk(res, buf);
         if (!res.writableEnded) res.end();
