@@ -654,6 +654,8 @@ function parseWhoami(stdout, stderr, code) {
             fingerprint: makeFingerprint(email || detail),
           };
         }
+        // Valid JSON with explicit null account or no identity fields means signed-out.
+        return { signedIn: false, provider: null, email: null, detail: null, fingerprint: null };
       }
     } catch {
       // Fall through to plain-text parsing.
