@@ -2,7 +2,7 @@
 
 Run Cindy tasks with the locally installed Amazon Kiro CLI (`kiro-cli`) over the Agent Client Protocol (ACP).
 
-## Key Features (v2.2.0)
+## Key Features (v2.2.1)
 
 - **Multi-Account Pool & Enterprise Pro Sign-In**: Add and manage isolated Kiro accounts (Google, GitHub, AWS Builder ID, and AWS IAM Identity Center Pro with optional start URL/region configuration) under **Settings → Model Providers → Amazon Kiro**. Each account uses a strictly isolated `--cindy-account-dir` with pre- and post-auth isolation verification (fail-closed exit code `77`, never falls back to default credentials).
 - **Remote, Cross-Account Guest & Host-Tools-Only App Modes**:
