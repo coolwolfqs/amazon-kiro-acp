@@ -391,6 +391,7 @@ function getExtraBinDirs(platform = process.platform, home = os.homedir(), env =
     const programFiles = env.ProgramFiles || 'C:\\Program Files';
     const programData = env.ProgramData || 'C:\\ProgramData';
     result = [
+      path.join(localAppData, 'Kiro-Cli'),
       path.join(localAppData, 'Programs', 'Kiro', 'bin'),
       path.join(localAppData, 'Programs', 'kiro-cli', 'bin'),
       path.join(localAppData, 'Microsoft', 'WinGet', 'Links'),

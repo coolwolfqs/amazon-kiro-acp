@@ -78,6 +78,7 @@ test('cross-platform executable detection, extra dirs, and Windows cmd.exe safet
     LOCALAPPDATA: 'C:\\Users\\demo\\AppData\\Local',
     APPDATA: 'C:\\Users\\demo\\AppData\\Roaming',
   });
+  assert.ok(winDirs.includes(path.join('C:\\Users\\demo\\AppData\\Local', 'Kiro-Cli')));
   assert.ok(winDirs.some((d) => d.includes('scoop')));
   assert.ok(winDirs.some((d) => d.includes('WinGet')));
   assert.ok(winDirs.some((d) => d.includes('chocolatey')));

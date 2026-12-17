@@ -2,7 +2,7 @@
 
 通过 Agent Client Protocol（ACP）将本机安装的 Amazon Kiro 命令行工具（`kiro-cli`）接入 Cindy，作为独立模型供应商与任务执行引擎使用。
 
-## 核心能力（v2.2.2）
+## 核心能力（v2.2.3）
 
 - **独立供应商、多账号池与企业 Pro 登录**：支持在「设置 → 模型供应商 → Amazon Kiro」添加和管理多个目录隔离账号（Google、GitHub、AWS Builder ID 设备码、AWS IAM Identity Center Pro 企业登录，可在插件设置页预配 Start URL 与 AWS 区域）。每个账号通过 `--cindy-account-dir` 严格隔离凭据、配置与历史，并在登录前后执行空目录隔离校验（异常直接以退出码 `77` 退出，绝不静默回落默认账号）。
 - **远程工作区、跨账号访客隔离与同账号本机应用限制模式**：
@@ -20,7 +20,7 @@
   - 经真机实测验证的 `v3` 轮次中并发转向（`_session/steering`）、`todo_list` → `plan` 清单映射与关联 Git 工作树目录校验放行。
   - 流式漏标 XML 过滤器（完整保护多反引号与 `~~~` 代码块）+ 单次自动纠偏 + 带抖动和 `Retry-After` 感知的瞬时错误重试。
 - **性能节流、一键诊断与三平台 CI**：
-  - 并行探测、活跃 5 分钟 / 空闲 60 分钟 SWR 缓存与渐进预览、设置页一键脱敏健康诊断（含 Cindy 协议就绪度）、一键原地升级 `kiro-cli`，并接入 macOS / Linux / Windows 三平台 GitHub Actions CI。
+  - 并行探测、活跃 5 分钟 / 空闲 60 分钟 SWR 缓存与渐进预览、设置页一键脱敏健康诊断（含 Cindy 协议就绪度）、一键原地升级 `kiro-cli`，并接入 macOS / Linux / Windows 三平台 GitHub Actions CI；Windows 自动探测覆盖 `%LOCALAPPDATA%\Kiro-Cli` 安装目录。
   - 流式 XML / SSE / 更新日志线性增量处理、额外 bin 目录短缓存、`listModels` 按账号/模式隔离并发，设置页余量与主进程等待均覆盖慢 `/usage` 探测。
 
 ## 快速开始
