@@ -9,14 +9,19 @@ const { spawn } = require('node:child_process');
 const CONFIG_DIR_NAME = 'cindy-amazon-kiro-acp';
 const CONFIG_FILE_NAME = 'config.json';
 const USAGE_CACHE_FILE_NAME = 'usage-cache.json';
+const ACTIVITY_FILE_NAME = 'activity.json';
+const USAGE_RETRY_FILE_NAME = 'usage-retry.json';
 const MODEL_CATALOG_FILE_NAME = 'model-catalog.json';
 const MAX_OUTPUT_BYTES = 256 * 1024;
 const TOUCH_ACTIVE_MIN_INTERVAL_MS = 30 * 1000;
+const RESOLVE_CACHE_TTL_MS = 5000;
+const STALE_TEMP_DIR_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 // eslint-disable-next-line no-control-regex
 const ANSI_RE = /\u001b\[[0-9;]*[A-Za-z]/g;
 
 let lastTouchedActiveMs = 0;
+let resolveCache = null;
 
 function getConfigDir() {
   if (process.platform === 'win32') {
@@ -34,12 +39,20 @@ function getConfigFilePath() {
   return path.join(getConfigDir(), CONFIG_FILE_NAME);
 }
 
-function getUsageCacheFilePath() {
-  return path.join(getConfigDir(), USAGE_CACHE_FILE_NAME);
+function getUsageCacheFilePath(baseDir) {
+  return path.join(baseDir || getConfigDir(), USAGE_CACHE_FILE_NAME);
 }
 
-function getModelCatalogFilePath() {
-  return path.join(getConfigDir(), MODEL_CATALOG_FILE_NAME);
+function getActivityFilePath(baseDir) {
+  return path.join(baseDir || getConfigDir(), ACTIVITY_FILE_NAME);
+}
+
+function getUsageRetryFilePath(baseDir) {
+  return path.join(baseDir || getConfigDir(), USAGE_RETRY_FILE_NAME);
+}
+
+function getModelCatalogFilePath(baseDir) {
+  return path.join(baseDir || getConfigDir(), MODEL_CATALOG_FILE_NAME);
 }
 
 function readJsonFile(filePath) {
@@ -55,12 +68,53 @@ function readJsonFile(filePath) {
   return null;
 }
 
+function renameWithRetrySync(tempPath, targetPath) {
+  let lastErr;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    try {
+      fs.renameSync(tempPath, targetPath);
+      return;
+    } catch (error) {
+      lastErr = error;
+      if (process.platform !== 'win32' || (error && error.code !== 'EPERM' && error.code !== 'EBUSY')) {
+        throw error;
+      }
+      // Brief busy-wait fallback for Windows file lock contention (<= 15ms total).
+      const waitUntil = Date.now() + 3 * (attempt + 1);
+      while (Date.now() < waitUntil) { /* spin */ }
+    }
+  }
+  throw lastErr;
+}
+
 function writeJsonFileAtomic(filePath, data) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
-  const temp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(temp, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
-  fs.renameSync(temp, filePath);
+  const temp = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(temp, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
+    renameWithRetrySync(temp, filePath);
+  } catch (error) {
+    try { fs.rmSync(temp, { force: true }); } catch { /* ignore */ }
+    throw error;
+  }
+}
+
+async function writeJsonFileAtomicAsync(filePath, data) {
+  const dir = path.dirname(filePath);
+  await fs.promises.mkdir(dir, { recursive: true });
+  const temp = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+  try {
+    await fs.promises.writeFile(temp, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
+    await fs.promises.rename(temp, filePath);
+  } catch (error) {
+    try { await fs.promises.rm(temp, { force: true }); } catch { /* ignore */ }
+    throw error;
+  }
+}
+
+function clearResolveCache() {
+  resolveCache = null;
 }
 
 function readConfig() {
@@ -69,6 +123,7 @@ function readConfig() {
 
 function writeConfig(nextConfig) {
   writeJsonFileAtomic(getConfigFilePath(), nextConfig);
+  clearResolveCache();
 }
 
 function readSavedPath() {
@@ -85,6 +140,7 @@ function saveCustomPath(cliPath) {
 function clearCustomPath() {
   const cfg = readConfig();
   delete cfg.cliPath;
+  clearResolveCache();
   try {
     if (Object.keys(cfg).length === 0) {
       fs.rmSync(getConfigFilePath(), { force: true });
@@ -96,27 +152,82 @@ function clearCustomPath() {
   }
 }
 
-function readUsageCache() {
-  return readJsonFile(getUsageCacheFilePath());
+function readUsageCache(baseDir) {
+  return readJsonFile(getUsageCacheFilePath(baseDir));
 }
 
-function writeUsageCache(nextCache) {
+function writeUsageCache(nextCache, baseDir) {
   try {
-    writeJsonFileAtomic(getUsageCacheFilePath(), nextCache);
+    writeJsonFileAtomic(getUsageCacheFilePath(baseDir), nextCache);
   } catch {
     // Ignore cache write errors.
   }
 }
 
-function touchActiveTimestamp(nowMs = Date.now()) {
+function readUsageRetryState(baseDir) {
+  return readJsonFile(getUsageRetryFilePath(baseDir));
+}
+
+function writeUsageRetryState(state, baseDir) {
+  try {
+    writeJsonFileAtomic(getUsageRetryFilePath(baseDir), state);
+  } catch {
+    // Ignore retry state write errors.
+  }
+}
+
+function clearUsageRetryState(baseDir) {
+  try {
+    fs.rmSync(getUsageRetryFilePath(baseDir), { force: true });
+  } catch {
+    // Ignore cleanup errors.
+  }
+}
+
+function readLastActiveAt(baseDir) {
+  const activity = readJsonFile(getActivityFilePath(baseDir));
+  if (activity && typeof activity.lastActiveAt === 'number' && Number.isFinite(activity.lastActiveAt)) {
+    return activity.lastActiveAt;
+  }
+  const legacy = readUsageCache(baseDir);
+  if (legacy && typeof legacy.lastActiveAt === 'number' && Number.isFinite(legacy.lastActiveAt)) {
+    return legacy.lastActiveAt;
+  }
+  return 0;
+}
+
+function touchActiveTimestamp(nowMs = Date.now(), baseDir) {
   if (nowMs - lastTouchedActiveMs < TOUCH_ACTIVE_MIN_INTERVAL_MS) return;
   lastTouchedActiveMs = nowMs;
+  writeJsonFileAtomicAsync(getActivityFilePath(baseDir), { lastActiveAt: nowMs }).catch(() => {
+    // Ignore async activity timestamp errors.
+  });
+}
+
+function cleanupStaleTempDirs(prefixes, maxAgeMs = STALE_TEMP_DIR_MAX_AGE_MS, tmpRoot = os.tmpdir()) {
+  const list = Array.isArray(prefixes) ? prefixes.filter((p) => typeof p === 'string' && p.length > 0) : [];
+  if (list.length === 0) return 0;
+  const cutoff = Date.now() - maxAgeMs;
+  let removed = 0;
   try {
-    const existing = readUsageCache() || {};
-    writeUsageCache({ ...existing, lastActiveAt: nowMs });
+    const entries = fs.readdirSync(tmpRoot, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (!list.some((prefix) => entry.name.startsWith(prefix))) continue;
+      const fullPath = path.join(tmpRoot, entry.name);
+      try {
+        const stat = fs.lstatSync(fullPath);
+        if (stat.isSymbolicLink() || stat.mtimeMs > cutoff) continue;
+        fs.rmSync(fullPath, { recursive: true, force: true });
+        removed += 1;
+      } catch {
+        // Ignore individual entry errors.
+      }
+    }
   } catch {
-    // Ignore activity timestamp errors.
+    // Ignore tmpdir read errors.
   }
+  return removed;
 }
 
 function readModelCatalogCache() {
@@ -165,8 +276,8 @@ function getExtraBinDirs() {
   ];
 }
 
-function buildChildEnv(cliPath) {
-  const env = { ...process.env };
+function buildChildEnv(cliPath, extraEnv) {
+  const env = { ...process.env, ...(extraEnv && typeof extraEnv === 'object' ? extraEnv : {}) };
   const pathKey = Object.keys(env).find((k) => k.toLowerCase() === 'path') || 'PATH';
   const sep = path.delimiter;
   const current = (env[pathKey] || '').split(sep).filter(Boolean);
@@ -220,45 +331,87 @@ function findAutoKiroPath() {
   return null;
 }
 
-function resolveKiroChoice() {
+function getConfigMtimeKey() {
+  const cfgPath = getConfigFilePath();
+  try {
+    const stat = fs.statSync(cfgPath);
+    return `${cfgPath}:${stat.mtimeMs}:${stat.size}`;
+  } catch {
+    return `${cfgPath}:missing`;
+  }
+}
+
+function resolveKiroChoice(options = {}) {
+  const now = Date.now();
+  const pathEnv = process.env.PATH || process.env.Path || '';
+  const mtimeKey = getConfigMtimeKey();
+  if (
+    !options.noCache &&
+    resolveCache &&
+    now - resolveCache.at < RESOLVE_CACHE_TTL_MS &&
+    resolveCache.mtimeKey === mtimeKey &&
+    resolveCache.pathEnv === pathEnv
+  ) {
+    return { ...resolveCache.value };
+  }
+
+  let value;
   const chosen = readSavedPath();
   if (chosen) {
     if (isExecutableFile(chosen)) {
-      return { source: 'chosen', path: chosen, chosen };
+      value = { source: 'chosen', path: chosen, chosen };
+    } else {
+      value = { source: 'chosen', path: null, chosen };
     }
-    return { source: 'chosen', path: null, chosen };
+  } else {
+    const autoPath = findAutoKiroPath();
+    value = { source: 'auto', path: autoPath, chosen: null };
   }
-  const autoPath = findAutoKiroPath();
-  return { source: 'auto', path: autoPath, chosen: null };
+
+  resolveCache = { at: now, mtimeKey, pathEnv, value };
+  return { ...value };
 }
 
 function killTree(child, signal) {
   if (!child || !child.pid) return;
   if (process.platform === 'win32') {
     try {
-      spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+      const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
         stdio: 'ignore',
         windowsHide: true,
+      });
+      killer.on('error', () => {
+        try { child.kill(); } catch { /* ignore */ }
       });
     } catch {
       try { child.kill(); } catch { /* ignore */ }
     }
     return;
   }
+  const sig = signal || 'SIGTERM';
+  // Kill entire POSIX process group when spawned detached, falling back to direct child.
   try {
-    child.kill(signal || 'SIGTERM');
+    process.kill(-child.pid, sig);
+    return;
+  } catch {
+    // Not a process group leader or already exited; fall through to direct kill.
+  }
+  try {
+    child.kill(sig);
   } catch {
     // Process already exited.
   }
 }
 
 function spawnKiro(cliPath, args, options = {}) {
-  const env = buildChildEnv(cliPath);
+  const baseEnv = buildChildEnv(cliPath, options.env);
+  const useProcessGroup = process.platform !== 'win32' && options.processGroup !== false;
   return spawn(cliPath, args, {
     stdio: options.stdio || ['pipe', 'pipe', 'pipe'],
     cwd: options.cwd,
-    env,
+    env: baseEnv,
     shell: false,
+    detached: useProcessGroup,
     windowsHide: true,
   });
 }
@@ -275,6 +428,8 @@ function runKiroCommand(cliPath, args, timeoutMs = 8000, options = {}) {
       child = spawnKiro(cliPath, args, {
         stdio: ['ignore', 'pipe', 'pipe'],
         cwd: options.cwd,
+        env: options.env,
+        processGroup: options.processGroup,
       });
     } catch (error) {
       resolve({
@@ -287,10 +442,17 @@ function runKiroCommand(cliPath, args, timeoutMs = 8000, options = {}) {
       return;
     }
 
+    if (typeof options.onSpawn === 'function') {
+      try { options.onSpawn(child); } catch { /* ignore */ }
+    }
+
     const done = (result) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (typeof options.onExit === 'function') {
+        try { options.onExit(child); } catch { /* ignore */ }
+      }
       resolve(result);
     };
 
@@ -675,27 +837,41 @@ async function verifyKiroExecutable(cliPath) {
 module.exports = {
   buildChildEnv,
   classifyModelGroup,
+  cleanupStaleTempDirs,
   clearCustomPath,
+  clearResolveCache,
+  clearUsageRetryState,
   formatContextShort,
   formatNumberCompact,
+  getActivityFilePath,
+  getConfigDir,
   getConfigFilePath,
   getModelCatalogFilePath,
   getUsageCacheFilePath,
+  getUsageRetryFilePath,
   isExecutableFile,
   killTree,
   parseListModelsJson,
   parseUsageOutput,
   parseVersion,
   parseWhoami,
+  readConfig,
+  readJsonFile,
+  readLastActiveAt,
   readModelCatalogCache,
   readSavedPath,
   readUsageCache,
+  readUsageRetryState,
   resolveKiroChoice,
   runKiroCommand,
   saveCustomPath,
   spawnKiro,
   touchActiveTimestamp,
   verifyKiroExecutable,
+  writeConfig,
+  writeJsonFileAtomic,
+  writeJsonFileAtomicAsync,
   writeModelCatalogCache,
   writeUsageCache,
+  writeUsageRetryState,
 };

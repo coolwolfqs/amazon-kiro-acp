@@ -194,6 +194,14 @@
         lastModes = normModes.modes;
         lastDefaultMode = normModes.defaultMode;
       }
+      if (data && data.cacheVersion === KV_CACHE_VERSION && data.usage && typeof data.usage === 'object') {
+        lastUsage = {
+          usage: data.usage.usage || null,
+          detail: data.usage.detail || null,
+          cached: true,
+          stale: Boolean(data.usage.stale),
+        };
+      }
     } catch {
       // Start fresh if KV is empty or unavailable.
     }
@@ -209,6 +217,7 @@
           modelsUpdatedAt: lastModelsAt,
           modes: lastModes,
           defaultMode: lastDefaultMode,
+          usage: lastUsage,
         }),
       });
     } catch {
@@ -361,9 +370,13 @@
     if (inflightUsage && !force) return inflightUsage;
     inflightUsage = (async function () {
       try {
+        var reqParams = { force: Boolean(force) };
+        if (!force && lastDetection && lastDetection.account && lastDetection.account.signedIn && Date.now() - lastCheckedAt < 5000) {
+          reqParams.knownAccount = lastDetection.account;
+        }
         var response = await cindy.node.request({
           method: 'usageDetail',
-          params: { force: Boolean(force) },
+          params: reqParams,
           timeoutMs: USAGE_TIMEOUT_MS,
         });
         if (response && response.ok && response.result) {
@@ -379,6 +392,7 @@
               lastDetection.account.plan = res.detail.plan;
             }
             lastUsageError = res.ok ? null : (res.message || res.error || null);
+            saveCachedState();
           } else {
             if (lastUsage) lastUsage = { ...lastUsage, stale: true };
             lastUsageError = res.message || res.error || 'Could not read usage from kiro-cli.';
@@ -510,8 +524,7 @@
     });
   }
 
-  stateLoaded
-    .then(refreshLocale)
+  Promise.all([stateLoaded, refreshLocale()])
     .then(runDetect)
     .then(function () {
       return refreshModels('if-missing');

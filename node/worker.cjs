@@ -21,13 +21,16 @@ const readline = require('node:readline');
 const {
   classifyModelGroup,
   clearCustomPath,
+  clearUsageRetryState,
   formatContextShort,
   killTree,
   parseListModelsJson,
   parseUsageOutput,
   parseVersion,
   parseWhoami,
+  readLastActiveAt,
   readUsageCache,
+  readUsageRetryState,
   resolveKiroChoice,
   runKiroCommand,
   saveCustomPath,
@@ -35,6 +38,7 @@ const {
   verifyKiroExecutable,
   writeModelCatalogCache,
   writeUsageCache,
+  writeUsageRetryState,
 } = require('./resolve-kiro.cjs');
 
 const MODEL_PROBE_TIMEOUT_MS = 18000;
@@ -44,12 +48,54 @@ const USAGE_PROBE_TIMEOUT_MS = 15000;
 const USAGE_ACTIVE_WINDOW_MS = 30 * 60 * 1000;
 const USAGE_ACTIVE_TTL_MS = 5 * 60 * 1000;
 const USAGE_IDLE_TTL_MS = 60 * 60 * 1000;
+const USAGE_RETRY_BASE_MS = 60 * 1000;
+const USAGE_RETRY_MAX_MS = 15 * 60 * 1000;
 const MAX_MODELS = 200;
 const VALID_EFFORTS = new Set(['minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 const CINDY_MODES = new Set(['default', 'acceptEdits', 'auto', 'plan']);
 
+const activeChildren = new Set();
+const inFlightDetects = new Map();
+const inFlightWhoami = new Map();
+const inFlightUsage = new Map();
 let inFlightModels = null;
-let inFlightUsage = null;
+
+function trackChild(child) {
+  if (child) activeChildren.add(child);
+}
+
+function untrackChild(child) {
+  if (child) activeChildren.delete(child);
+}
+
+function cleanupActiveChildren() {
+  for (const child of Array.from(activeChildren)) {
+    killTree(child, 'SIGKILL');
+    activeChildren.delete(child);
+  }
+}
+
+function runTrackedCommand(cliPath, args, timeoutMs, options = {}) {
+  return runKiroCommand(cliPath, args, timeoutMs, {
+    ...options,
+    onSpawn: (child) => {
+      trackChild(child);
+      if (typeof options.onSpawn === 'function') options.onSpawn(child);
+    },
+    onExit: (child) => {
+      untrackChild(child);
+      if (typeof options.onExit === 'function') options.onExit(child);
+    },
+  });
+}
+
+function notify(method, params) {
+  try {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n');
+  } catch {
+    // Ignore notification write errors on shutdown.
+  }
+}
 
 function reply(message) {
   process.stdout.write(JSON.stringify(message) + '\n');
@@ -193,72 +239,102 @@ function normalizeModelsFromSessionResult(result, catalogMap) {
   return out;
 }
 
-async function detectKiro() {
-  const choice = resolveKiroChoice();
-  if (!choice.path) {
-    return {
-      available: false,
-      reason: choice.source === 'chosen' ? 'chosen-path-missing' : 'not-installed',
-      cliPath: null,
-      source: choice.source,
-      chosen: choice.chosen,
-      version: null,
-      account: { signedIn: false, provider: null, email: null, detail: null, plan: null, fingerprint: null },
-    };
+async function queryWhoami(cliPath, options = {}) {
+  const scopeKey = `${cliPath}|${options.scopeKey || 'default'}`;
+  if (inFlightWhoami.has(scopeKey)) {
+    return inFlightWhoami.get(scopeKey);
   }
+  const p = (async () => {
+    let whoamiRes = await runTrackedCommand(cliPath, ['whoami', '-f', 'json'], 8000, { env: options.env });
+    if (!whoamiRes.ok && /unexpected argument|unknown|unrecognized/i.test(whoamiRes.stderr || '')) {
+      whoamiRes = await runTrackedCommand(cliPath, ['whoami'], 8000, { env: options.env });
+    }
+    return parseWhoami(whoamiRes.stdout, whoamiRes.stderr, whoamiRes.code);
+  })().finally(() => {
+    inFlightWhoami.delete(scopeKey);
+  });
+  inFlightWhoami.set(scopeKey, p);
+  return p;
+}
 
-  const versionRes = await runKiroCommand(choice.path, ['--version'], 8000);
-  if (!versionRes.ok) {
+async function detectKiro(options = {}) {
+  const scopeKey = options.scopeKey || 'default';
+  if (inFlightDetects.has(scopeKey)) {
+    return inFlightDetects.get(scopeKey);
+  }
+  const promise = (async () => {
+    const choice = resolveKiroChoice({ noCache: Boolean(options.noCache) });
+    if (!choice.path) {
+      return {
+        available: false,
+        reason: choice.source === 'chosen' ? 'chosen-path-missing' : 'not-installed',
+        cliPath: null,
+        source: choice.source,
+        chosen: choice.chosen,
+        version: null,
+        account: { signedIn: false, provider: null, email: null, detail: null, plan: null, fingerprint: null },
+      };
+    }
+
+    // Run --version and whoami in parallel to halve cold detection latency.
+    const [versionRes, account] = await Promise.all([
+      runTrackedCommand(choice.path, ['--version'], 8000, { env: options.env }),
+      queryWhoami(choice.path, options).catch(() => ({
+        signedIn: false, provider: null, email: null, detail: null, fingerprint: null,
+      })),
+    ]);
+
+    if (!versionRes.ok) {
+      return {
+        available: false,
+        reason: versionRes.timedOut ? 'version-timeout' : 'exec-failed',
+        cliPath: choice.path,
+        source: choice.source,
+        chosen: choice.chosen,
+        version: null,
+        detail: (versionRes.stderr || versionRes.stdout || '').trim().slice(0, 200),
+        account: { signedIn: false, provider: null, email: null, detail: null, plan: null, fingerprint: null },
+      };
+    }
+
+    const version = parseVersion(versionRes.stdout || versionRes.stderr);
+    const cachedUsage = readUsageCache(options.cacheDir);
+    const sameCachedAccount = Boolean(
+      account.signedIn &&
+      account.fingerprint &&
+      cachedUsage &&
+      cachedUsage.accountFingerprint &&
+      cachedUsage.accountFingerprint === account.fingerprint,
+    );
+    const cachedPlan = sameCachedAccount && cachedUsage.detail && cachedUsage.detail.plan
+      ? cachedUsage.detail.plan
+      : null;
+
     return {
-      available: false,
-      reason: versionRes.timedOut ? 'version-timeout' : 'exec-failed',
+      available: true,
+      reason: account.signedIn ? 'ok' : 'not-logged-in',
       cliPath: choice.path,
       source: choice.source,
       chosen: choice.chosen,
-      version: null,
-      detail: (versionRes.stderr || versionRes.stdout || '').trim().slice(0, 200),
-      account: { signedIn: false, provider: null, email: null, detail: null, plan: null, fingerprint: null },
+      version,
+      account: {
+        ...account,
+        plan: cachedPlan,
+      },
     };
-  }
-
-  const version = parseVersion(versionRes.stdout || versionRes.stderr);
-  let whoamiRes = await runKiroCommand(choice.path, ['whoami', '-f', 'json'], 8000);
-  if (!whoamiRes.ok && /unexpected argument|unknown|unrecognized/i.test(whoamiRes.stderr || '')) {
-    whoamiRes = await runKiroCommand(choice.path, ['whoami'], 8000);
-  }
-  const account = parseWhoami(whoamiRes.stdout, whoamiRes.stderr, whoamiRes.code);
-  const cachedUsage = readUsageCache();
-  const sameCachedAccount = Boolean(
-    account.signedIn &&
-    account.fingerprint &&
-    cachedUsage &&
-    cachedUsage.accountFingerprint &&
-    cachedUsage.accountFingerprint === account.fingerprint,
-  );
-  const cachedPlan = sameCachedAccount && cachedUsage.detail && cachedUsage.detail.plan
-    ? cachedUsage.detail.plan
-    : null;
-
-  return {
-    available: true,
-    reason: account.signedIn ? 'ok' : 'not-logged-in',
-    cliPath: choice.path,
-    source: choice.source,
-    chosen: choice.chosen,
-    version,
-    account: {
-      ...account,
-      plan: cachedPlan,
-    },
-  };
+  })().finally(() => {
+    inFlightDetects.delete(scopeKey);
+  });
+  inFlightDetects.set(scopeKey, promise);
+  return promise;
 }
 
-async function fetchCliModelCatalog(cliPath) {
-  const res = await runKiroCommand(
+async function fetchCliModelCatalog(cliPath, options = {}) {
+  const res = await runTrackedCommand(
     cliPath,
     ['chat', '--list-models', '-f', 'json'],
     LIST_MODELS_CLI_TIMEOUT_MS,
-    { cwd: os.tmpdir() },
+    { cwd: os.tmpdir(), env: options.env },
   );
   if (!res.ok) return { models: [], defaultModel: null, contextWindows: {} };
   const parsed = parseListModelsJson(res.stdout);
@@ -272,14 +348,16 @@ async function fetchCliModelCatalog(cliPath) {
   return parsed;
 }
 
-function probeAcpSessionOnce(cliPath) {
+function probeAcpSessionOnce(cliPath, options = {}) {
   return new Promise((resolve) => {
     let child;
     try {
       child = spawnKiro(cliPath, ['acp'], {
         stdio: ['pipe', 'pipe', 'pipe'],
         cwd: os.tmpdir(),
+        env: options.env,
       });
+      trackChild(child);
     } catch (error) {
       resolve({
         ok: false,
@@ -297,6 +375,7 @@ function probeAcpSessionOnce(cliPath) {
     let nextId = 1;
     let latestAsyncConfigOptions = null;
     let asyncModelsWaiter = null;
+    let rl = null;
 
     const cleanupAndResolve = (result) => {
       if (settled) return;
@@ -306,8 +385,12 @@ function probeAcpSessionOnce(cliPath) {
         clearTimeout(asyncModelsWaiter.timer);
         asyncModelsWaiter = null;
       }
+      if (rl) {
+        try { rl.close(); } catch { /* ignore */ }
+      }
       try { child.stdin.end(); } catch { /* ignore */ }
       killTree(child, 'SIGKILL');
+      untrackChild(child);
       resolve(result);
     };
 
@@ -326,7 +409,7 @@ function probeAcpSessionOnce(cliPath) {
       if (stderrText.length < 4096) stderrText += chunk.toString('utf8');
     });
 
-    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
     rl.on('line', (line) => {
       if (!line.trim()) return;
       let msg;
@@ -534,30 +617,52 @@ async function listModels() {
   return inFlightModels;
 }
 
-function getEffectiveUsageTtlMs(cache, nowMs) {
-  const lastActiveAt = cache && typeof cache.lastActiveAt === 'number' ? cache.lastActiveAt : 0;
+function getEffectiveUsageTtlMs(cache, nowMs, cacheDir) {
+  const lastActiveAt = Math.max(
+    readLastActiveAt(cacheDir),
+    cache && typeof cache.lastActiveAt === 'number' ? cache.lastActiveAt : 0,
+  );
   const isActive = lastActiveAt > 0 && nowMs - lastActiveAt <= USAGE_ACTIVE_WINDOW_MS;
   return isActive ? USAGE_ACTIVE_TTL_MS : USAGE_IDLE_TTL_MS;
 }
 
-async function fetchUsageInternal({ force = false } = {}) {
+function recordUsageBackoff(cacheDir, fingerprint, nowMs) {
+  const prev = readUsageRetryState(cacheDir);
+  const sameFp = prev && prev.accountFingerprint === fingerprint;
+  const failures = sameFp && typeof prev.failures === 'number' ? prev.failures + 1 : 1;
+  const delayMs = Math.min(USAGE_RETRY_MAX_MS, USAGE_RETRY_BASE_MS * Math.pow(2, Math.min(failures - 1, 5)));
+  writeUsageRetryState({
+    accountFingerprint: fingerprint,
+    failures,
+    lastFailureAt: nowMs,
+    nextAllowedAt: nowMs + delayMs,
+  }, cacheDir);
+}
+
+async function fetchUsageInternal({ force = false, knownAccount = null, requestId = null, preview = false, env = null, cacheDir = null, scopeKey = 'default' } = {}) {
   const choice = resolveKiroChoice();
   if (!choice.path) {
     return { ok: false, error: 'not-installed', usage: null, detail: null };
   }
 
-  let whoamiRes = await runKiroCommand(choice.path, ['whoami', '-f', 'json'], 8000);
-  if (!whoamiRes.ok && /unexpected argument|unknown|unrecognized/i.test(whoamiRes.stderr || '')) {
-    whoamiRes = await runKiroCommand(choice.path, ['whoami'], 8000);
+  let account;
+  if (
+    knownAccount &&
+    knownAccount.signedIn &&
+    typeof knownAccount.fingerprint === 'string' &&
+    knownAccount.fingerprint.trim()
+  ) {
+    account = knownAccount;
+  } else {
+    account = await queryWhoami(choice.path, { env, scopeKey });
   }
-  const account = parseWhoami(whoamiRes.stdout, whoamiRes.stderr, whoamiRes.code);
   if (!account.signedIn) {
     return { ok: false, error: 'not-signed-in', usage: null, detail: null };
   }
   const currentFingerprint = account.fingerprint || null;
 
   const nowMs = Date.now();
-  const cached = readUsageCache();
+  const cached = readUsageCache(cacheDir);
   const sameAccount = Boolean(
     cached &&
     currentFingerprint &&
@@ -565,7 +670,7 @@ async function fetchUsageInternal({ force = false } = {}) {
     cached.accountFingerprint === currentFingerprint,
   );
   if (!force && sameAccount && cached.usage && typeof cached.updatedAt === 'number') {
-    const ttlMs = getEffectiveUsageTtlMs(cached, nowMs);
+    const ttlMs = getEffectiveUsageTtlMs(cached, nowMs, cacheDir);
     if (nowMs - cached.updatedAt < ttlMs) {
       return {
         ok: true,
@@ -576,18 +681,53 @@ async function fetchUsageInternal({ force = false } = {}) {
     }
   }
 
-  if (inFlightUsage) {
-    return inFlightUsage;
+  // Respect persistent failure backoff across on-demand worker recycles unless forced.
+  if (!force) {
+    const retryState = readUsageRetryState(cacheDir);
+    if (
+      retryState &&
+      retryState.accountFingerprint === currentFingerprint &&
+      typeof retryState.nextAllowedAt === 'number' &&
+      nowMs < retryState.nextAllowedAt
+    ) {
+      if (sameAccount && cached.usage) {
+        return {
+          ok: true,
+          cached: true,
+          stale: true,
+          usage: cached.usage,
+          detail: cached.detail || null,
+        };
+      }
+      return {
+        ok: false,
+        error: 'backoff',
+        message: 'Usage probe cooling down after recent failure.',
+        usage: null,
+        detail: null,
+      };
+    }
   }
 
-  inFlightUsage = (async () => {
-    const res = await runKiroCommand(
+  // Progressive preview: emit last known snapshot immediately while refreshing upstream.
+  if (preview && requestId !== null && sameAccount && cached.usage) {
+    notify('cindy/harness-usage-preview', { requestId, usage: cached.usage });
+  }
+
+  const flightKey = `${scopeKey}|${currentFingerprint || 'anon'}`;
+  if (inFlightUsage.has(flightKey)) {
+    return inFlightUsage.get(flightKey);
+  }
+
+  const promise = (async () => {
+    const res = await runTrackedCommand(
       choice.path,
       ['chat', '--no-interactive', '--agent-engine', 'v2', '/usage'],
       USAGE_PROBE_TIMEOUT_MS,
-      { cwd: os.tmpdir() },
+      { cwd: os.tmpdir(), env },
     );
     if (res.timedOut) {
+      recordUsageBackoff(cacheDir, currentFingerprint, Date.now());
       const err = new Error('Timed out while reading Kiro credit usage.');
       err.code = -32001;
       err.data = { reason: 'usage-timeout' };
@@ -595,6 +735,7 @@ async function fetchUsageInternal({ force = false } = {}) {
     }
     const parsed = parseUsageOutput(res.stdout, Date.now());
     if (!parsed) {
+      recordUsageBackoff(cacheDir, currentFingerprint, Date.now());
       return {
         ok: false,
         error: res.ok ? 'unparseable' : 'exec-failed',
@@ -605,14 +746,14 @@ async function fetchUsageInternal({ force = false } = {}) {
       };
     }
 
+    clearUsageRetryState(cacheDir);
     const nextCache = {
-      ...(sameAccount && cached ? cached : (cached && typeof cached.lastActiveAt === 'number' ? { lastActiveAt: cached.lastActiveAt } : {})),
       accountFingerprint: currentFingerprint,
       updatedAt: parsed.usage.updatedAt,
       usage: parsed.usage,
       detail: parsed.detail,
     };
-    writeUsageCache(nextCache);
+    writeUsageCache(nextCache, cacheDir);
 
     return {
       ok: true,
@@ -621,10 +762,11 @@ async function fetchUsageInternal({ force = false } = {}) {
       detail: parsed.detail,
     };
   })().finally(() => {
-    inFlightUsage = null;
+    inFlightUsage.delete(flightKey);
   });
 
-  return inFlightUsage;
+  inFlightUsage.set(flightKey, promise);
+  return promise;
 }
 
 async function handleUsage(params, request) {
@@ -632,13 +774,21 @@ async function handleUsage(params, request) {
     (request && request.cindy && request.cindy.retryTimedOutUsage) ||
     (params && params.force),
   );
-  const result = await fetchUsageInternal({ force: retryTimedOut });
+  const preview = Boolean(request && request.cindy && request.cindy.usagePreview);
+  const result = await fetchUsageInternal({
+    force: retryTimedOut,
+    preview,
+    requestId: request && request.id !== undefined ? request.id : null,
+  });
   return result && result.usage ? result.usage : null;
 }
 
 async function handleUsageDetail(params) {
   try {
-    return await fetchUsageInternal({ force: Boolean(params && params.force) });
+    return await fetchUsageInternal({
+      force: Boolean(params && params.force),
+      knownAccount: params && params.knownAccount ? params.knownAccount : null,
+    });
   } catch (error) {
     return {
       ok: false,
@@ -711,7 +861,8 @@ async function dispatch(method, params, request) {
   }
 }
 
-readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', async (line) => {
+const stdinRl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+stdinRl.on('line', async (line) => {
   if (!line.trim()) return;
   let request;
   try {
@@ -740,4 +891,17 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line
       },
     });
   }
+});
+
+stdinRl.on('close', () => {
+  cleanupActiveChildren();
+});
+for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+  process.on(sig, () => {
+    cleanupActiveChildren();
+    process.exit(0);
+  });
+}
+process.on('exit', () => {
+  cleanupActiveChildren();
 });

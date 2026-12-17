@@ -37,6 +37,8 @@
 const ASYNC_CONFIG_WAIT_MS = 5000;
 const MAX_TRANSIENT_RETRIES = 2;
 const DEFAULT_RETRY_DELAYS_MS = Object.freeze([1500, 3000]);
+const MAX_RETRY_AFTER_MS = 15000;
+const MAX_TRACKED_SESSIONS = 64;
 const DEFAULT_CONTEXT_WINDOW_FALLBACK = 200000;
 const BUILTIN_CONTEXT_WINDOWS = Object.freeze({
   'auto': 1000000,
@@ -350,6 +352,44 @@ function normalizeModeConfigOptions(configOptions) {
   return { configOptions: next, mappedVibeToDefault };
 }
 
+function serializeErrorText(errorObj) {
+  const err = asRecord(errorObj);
+  const dataStr = typeof err.data === 'string'
+    ? err.data
+    : (err.data !== undefined ? JSON.stringify(err.data) : '');
+  return `${err.message || ''} ${dataStr}`.toLowerCase();
+}
+
+function extractRetryAfterMs(errorObj) {
+  const err = asRecord(errorObj);
+  const data = asRecord(err.data);
+  const raw = data.retryAfterMs ?? data.retry_after_ms ?? data.retryAfter ?? data.retry_after;
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    const ms = raw > 1000 ? raw : raw * 1000;
+    return Math.min(MAX_RETRY_AFTER_MS, Math.max(250, Math.round(ms)));
+  }
+  const text = serializeErrorText(errorObj);
+  const m = text.match(/retry[- ]after[:=\s]+(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds)?/i);
+  if (m) {
+    const val = Number(m[1]);
+    if (Number.isFinite(val) && val > 0) {
+      const unit = (m[2] || 's').toLowerCase();
+      const ms = unit === 'ms' ? val : val * 1000;
+      return Math.min(MAX_RETRY_AFTER_MS, Math.max(250, Math.round(ms)));
+    }
+  }
+  return null;
+}
+
+function computeRetryDelayMs(baseDelayMs, errorObj, disableJitter = false) {
+  const retryAfter = extractRetryAfterMs(errorObj);
+  if (retryAfter !== null) return retryAfter;
+  if (!baseDelayMs || baseDelayMs <= 0) return 0;
+  if (disableJitter) return baseDelayMs;
+  const jitter = 0.8 + Math.random() * 0.4; // +/- 20%
+  return Math.max(100, Math.round(baseDelayMs * jitter));
+}
+
 function isRetryablePromptError(errorObj) {
   if (!errorObj || typeof errorObj !== 'object') return false;
   const code = errorObj.code;
@@ -358,18 +398,14 @@ function isRetryablePromptError(errorObj) {
     return false;
   }
 
-  const cindyErr = classifyCindyError(errorObj);
+  const text = serializeErrorText(errorObj);
+  const cindyErr = classifyCindyError(errorObj, text);
   if (cindyErr) {
     return cindyErr.kind === 'network-error' || cindyErr.kind === 'overloaded';
   }
 
-  const dataStr = typeof errorObj.data === 'string'
-    ? errorObj.data
-    : JSON.stringify(errorObj.data || '');
-  const text = `${errorObj.message || ''} ${dataStr}`.toLowerCase();
-
   // Never retry deterministic non-transient errors.
-  if (/context length|token limit|too large|payload too large|invalid argument|invalid request|bad request|unsupported|forbidden|permission denied|cancelled|canceled|aborted/i.test(text)) {
+  if (/context length|token limit|too large|payload too large|invalid argument|invalid request|bad request|malformed|schema|validation|model not found|unknown model|session not found|unsupported|forbidden|permission denied|unauthorized|not logged in|cancelled|canceled|aborted/i.test(text)) {
     return false;
   }
 
@@ -378,21 +414,27 @@ function isRetryablePromptError(errorObj) {
     return true;
   }
 
-  // Kiro CLI surfaces transient upstream / stream disconnects as generic -32603 Internal error.
+  // Kiro CLI surfaces generic upstream / stream disconnects as plain "-32603 Internal error".
   if (code === -32603) {
-    return true;
+    const trimmedMsg = String(errorObj.message || '').trim().toLowerCase();
+    if (!trimmedMsg || trimmedMsg === 'internal error' || /internal|upstream|stream|eof|broken pipe/i.test(text)) {
+      return true;
+    }
   }
 
   return false;
 }
 
-function classifyCindyError(errorObj) {
+function classifyCindyError(errorObj, precomputedText) {
   const err = asRecord(errorObj);
   const data = asRecord(err.data);
   const existingMeta = asRecord(asRecord(data._meta).cindy);
   if (existingMeta.kind) return null;
 
-  const text = `${err.message || ''} ${typeof err.data === 'string' ? err.data : JSON.stringify(data || '')}`.toLowerCase();
+  const text = typeof precomputedText === 'string' ? precomputedText : serializeErrorText(errorObj);
+  if (/proxyconnect|socks connect|http 407|proxy authentication|econnreset|econnrefused|enotfound|etimedout|eai_again|socket hang up|fetch failed|request timed out|connection closed|connection reset|network error|proxy error|dns/i.test(text)) {
+    return { kind: 'network-error' };
+  }
   if (
     err.code === -32000 ||
     /not logged in|unauthenticated|authentication required|auth required|expired token|invalid token|credentials|unauthorized|please log in|kiro-cli login/i.test(text)
@@ -404,9 +446,6 @@ function classifyCindyError(errorObj) {
   }
   if (/overloaded|service unavailable|temporarily unavailable|capacity|throttl/i.test(text)) {
     return { kind: 'overloaded' };
-  }
-  if (/econnreset|econnrefused|enotfound|etimedout|eai_again|socket hang up|fetch failed|request timed out|connection closed|connection reset|network error|proxy error|dns/i.test(text)) {
-    return { kind: 'network-error' };
   }
   return null;
 }
@@ -478,11 +517,44 @@ function couldBeLeakedTagPrefix(fragment) {
 function createLeakedXmlStreamFilter() {
   let buffer = '';
   let activeTag = null;
+  let activeCloseRe = null;
+  let activeCloseLen = 0;
   let eatNextNewline = false;
   let fenceChar = null;
   let fenceLen = 0;
   let atLineStart = true;
   let detected = false;
+
+  function emitPlainSpanUntilNextLt() {
+    const nextLt = buffer.indexOf('<', 1);
+    const span = nextLt === -1 ? buffer : buffer.slice(0, nextLt);
+    const fenceMatch = span.match(/(?:^|\n)[ \t]*(?:`{3,}|~{3,})[^\n]*\n?/);
+    if (fenceMatch) {
+      const cutEnd = fenceMatch.index + fenceMatch[0].length;
+      const beforeAndFence = buffer.slice(0, cutEnd);
+      updateFenceTracker(beforeAndFence);
+      buffer = buffer.slice(cutEnd);
+      return beforeAndFence;
+    }
+    if (nextLt === -1) {
+      const lastNl = span.lastIndexOf('\n');
+      if (lastNl !== -1) {
+        const tailPart = span.slice(lastNl + 1);
+        if (/^[ \t]*(?:`{1,16}|~{1,16})[^\n]*$/.test(tailPart) && tailPart.length <= 64) {
+          const safe = span.slice(0, lastNl + 1);
+          updateFenceTracker(safe);
+          buffer = tailPart;
+          return safe;
+        }
+      }
+      updateFenceTracker(span);
+      buffer = '';
+      return span;
+    }
+    updateFenceTracker(span);
+    buffer = buffer.slice(nextLt);
+    return span;
+  }
 
   function updateFenceTracker(text) {
     let i = 0;
@@ -551,18 +623,18 @@ function createLeakedXmlStreamFilter() {
       }
 
       if (activeTag) {
-        const closeTag = `</${activeTag}>`;
-        const closeIdx = buffer.toLowerCase().indexOf(closeTag);
-        if (closeIdx !== -1) {
-          buffer = buffer.slice(closeIdx + closeTag.length);
+        const closeMatch = activeCloseRe.exec(buffer);
+        if (closeMatch) {
+          buffer = buffer.slice(closeMatch.index + closeMatch[0].length);
           activeTag = null;
+          activeCloseRe = null;
+          activeCloseLen = 0;
           eatNextNewline = true;
           continue;
         }
         // Keep only enough tail to detect a split closing tag across chunks.
-        const keep = closeTag.length;
-        if (buffer.length > keep) {
-          buffer = buffer.slice(buffer.length - keep);
+        if (buffer.length > activeCloseLen) {
+          buffer = buffer.slice(buffer.length - activeCloseLen);
         }
         break;
       }
@@ -630,10 +702,8 @@ function createLeakedXmlStreamFilter() {
           // Wait for more bytes to decide if this is a leaked tag.
           break;
         }
-        // Not a leaked tag prefix; emit '<' and move on.
-        out += '<';
-        updateFenceTracker('<');
-        buffer = buffer.slice(1);
+        // Not a leaked tag prefix; emit up to the next '<' in one pass.
+        out += emitPlainSpanUntilNextLt();
         continue;
       }
 
@@ -650,6 +720,8 @@ function createLeakedXmlStreamFilter() {
         }
         detected = true;
         activeTag = tagName;
+        activeCloseRe = new RegExp(`</${tagName}>`, 'i');
+        activeCloseLen = tagName.length + 3;
         buffer = buffer.slice(gtIdx + 1);
         continue;
       }
@@ -662,10 +734,8 @@ function createLeakedXmlStreamFilter() {
         continue;
       }
 
-      // Ordinary '<...>' text (e.g. HTML/generics/URL): emit '<' and continue scanning.
-      out += '<';
-      updateFenceTracker('<');
-      buffer = buffer.slice(1);
+      // Ordinary '<...>' text (e.g. HTML/generics/URL): emit through next '<' in one pass.
+      out += emitPlainSpanUntilNextLt();
     }
 
     return out;
@@ -675,6 +745,8 @@ function createLeakedXmlStreamFilter() {
     if (activeTag) {
       buffer = '';
       activeTag = null;
+      activeCloseRe = null;
+      activeCloseLen = 0;
       return '';
     }
     const rest = buffer;
@@ -763,6 +835,11 @@ function createBridgeState(emitCallback, options = {}) {
         sawUsageDuringCompact: false,
       };
       sessions.set(sessionId, state);
+      while (sessions.size > MAX_TRACKED_SESSIONS) {
+        const oldest = sessions.keys().next().value;
+        if (oldest === undefined) break;
+        sessions.delete(oldest);
+      }
     }
     return state;
   }
@@ -1461,7 +1538,8 @@ function createBridgeState(emitCallback, options = {}) {
             params: retryParams,
           };
 
-          const delayMs = retryDelaysMs[Math.min(attempt - 1, retryDelaysMs.length - 1)] || 1500;
+          const rawBaseDelay = retryDelaysMs[Math.min(attempt - 1, retryDelaysMs.length - 1)] || 1500;
+          const delayMs = computeRetryDelayMs(rawBaseDelay, msg.error, Boolean(options.disableRetryJitter));
           if (logStderr) {
             logStderr(
               `[kiro-acp] transient session/prompt error (code=${msg.error.code}): retry ${attempt}/${maxTransientRetries} in ${delayMs}ms`,

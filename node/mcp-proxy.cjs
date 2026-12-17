@@ -27,8 +27,9 @@ const KIRO_BUILTIN_TOOLS = new Set([
   'todo_list', 'subagent', 'use_aws', 'knowledge', 'introspect', 'goal', 'delegate',
 ]);
 const DISCOVERY_TIMEOUT_MS = 4000;
-const UPSTREAM_TIMEOUT_MS = 120000;
+const DEFAULT_UPSTREAM_TIMEOUT_MS = 10 * 60 * 1000;
 const MAX_PROXY_BODY_BYTES = 10 * 1024 * 1024;
+const MAX_ROUTES = 64;
 const MAX_TOOL_NAME = 64;
 const HOP_HEADERS = new Set(['host', 'connection', 'content-length', 'transfer-encoding', 'keep-alive', 'authorization']);
 
@@ -115,9 +116,22 @@ async function discoverTools(server) {
 
 function createMcpProxy(options = {}) {
   const log = typeof options.log === 'function' ? options.log : () => {};
+  const envTimeout = Number.parseInt(process.env.KIRO_ACP_MCP_TIMEOUT_MS || '', 10);
+  const upstreamTimeoutMs = typeof options.upstreamTimeoutMs === 'number' && options.upstreamTimeoutMs > 0
+    ? options.upstreamTimeoutMs
+    : (Number.isFinite(envTimeout) && envTimeout > 0 ? envTimeout : DEFAULT_UPSTREAM_TIMEOUT_MS);
   const routes = new Map(); // token -> route
   let server = null;
   let port = 0;
+
+  function setRoute(token, route) {
+    routes.set(token, route);
+    while (routes.size > MAX_ROUTES) {
+      const oldestKey = routes.keys().next().value;
+      if (oldestKey === undefined) break;
+      routes.delete(oldestKey);
+    }
+  }
 
   function aliasFor(route, name) {
     if (!route.collisions.has(name)) return name;
@@ -141,9 +155,35 @@ function createMcpProxy(options = {}) {
 
   function rewriteIncoming(route, msg) {
     if (msg && msg.method === 'tools/call' && msg.params && route.aliases.has(msg.params.name)) {
-      msg.params.name = route.aliases.get(msg.params.name);
+      return {
+        rewritten: true,
+        msg: { ...msg, params: { ...msg.params, name: route.aliases.get(msg.params.name) } },
+      };
     }
-    return msg;
+    return { rewritten: false, msg };
+  }
+
+  function isToolsListPayload(parsed) {
+    if (Array.isArray(parsed)) {
+      return parsed.some((item) => item && item.method === 'tools/list');
+    }
+    return Boolean(parsed && parsed.method === 'tools/list');
+  }
+
+  async function writeStreamChunk(res, chunk) {
+    if (res.writableEnded || res.destroyed) return false;
+    if (!res.write(chunk)) {
+      await new Promise((resolve) => {
+        const onDone = () => {
+          res.off('drain', onDone);
+          res.off('close', onDone);
+          resolve();
+        };
+        res.once('drain', onDone);
+        res.once('close', onDone);
+      });
+    }
+    return !res.writableEnded && !res.destroyed;
   }
 
   async function handle(req, res) {
@@ -167,12 +207,33 @@ function createMcpProxy(options = {}) {
       }
       chunks.push(c);
     }
-    let body = chunks.length ? Buffer.concat(chunks).toString('utf8') : undefined;
-    if (body) {
-      try {
-        const parsed = JSON.parse(body);
-        body = JSON.stringify(Array.isArray(parsed) ? parsed.map((x) => rewriteIncoming(route, x)) : rewriteIncoming(route, parsed));
-      } catch { /* forward raw */ }
+    let bodyBuf = chunks.length ? Buffer.concat(chunks) : undefined;
+    let bodyToSend = bodyBuf;
+    let shouldRewriteResponse = false;
+
+    if (bodyBuf && bodyBuf.length > 0) {
+      const mayNeedToolsList = bodyBuf.includes('tools/list');
+      const mayNeedAliasRewrite = route.aliases.size > 0 && bodyBuf.includes('tools/call');
+      if (mayNeedToolsList || mayNeedAliasRewrite) {
+        try {
+          const parsed = JSON.parse(bodyBuf.toString('utf8'));
+          shouldRewriteResponse = isToolsListPayload(parsed);
+          if (mayNeedAliasRewrite) {
+            if (Array.isArray(parsed)) {
+              let anyChanged = false;
+              const mapped = parsed.map((x) => {
+                const r = rewriteIncoming(route, x);
+                if (r.rewritten) anyChanged = true;
+                return r.msg;
+              });
+              if (anyChanged) bodyToSend = JSON.stringify(mapped);
+            } else {
+              const r = rewriteIncoming(route, parsed);
+              if (r.rewritten) bodyToSend = JSON.stringify(r.msg);
+            }
+          }
+        } catch { /* forward raw */ }
+      }
     }
 
     const headers = {};
@@ -188,7 +249,7 @@ function createMcpProxy(options = {}) {
     }
 
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
+    const timeoutId = setTimeout(() => controller.abort(), upstreamTimeoutMs);
     if (timeoutId.unref) timeoutId.unref();
     const onReqClose = () => {
       if (!res.writableEnded) controller.abort();
@@ -200,7 +261,7 @@ function createMcpProxy(options = {}) {
       upstream = await fetch(route.url, {
         method: req.method,
         headers,
-        body: req.method === 'GET' || req.method === 'DELETE' ? undefined : body,
+        body: req.method === 'GET' || req.method === 'DELETE' ? undefined : bodyToSend,
         duplex: 'half',
         signal: controller.signal,
       });
@@ -221,7 +282,20 @@ function createMcpProxy(options = {}) {
       });
       const type = upstream.headers.get('content-type') || '';
       res.writeHead(upstream.status, outHeaders);
+      if (type.includes('text/event-stream') && typeof res.flushHeaders === 'function') {
+        res.flushHeaders();
+      }
       if (!upstream.body) { res.end(); return; }
+
+      // Fast zero-parse streaming pass-through for all non-tools/list calls (e.g. tools/call).
+      if (!shouldRewriteResponse) {
+        for await (const chunk of upstream.body) {
+          const ok = await writeStreamChunk(res, chunk);
+          if (!ok) break;
+        }
+        if (!res.writableEnded) res.end();
+        return;
+      }
 
       if (type.includes('text/event-stream')) {
         const decoder = new TextDecoder();
@@ -236,11 +310,12 @@ function createMcpProxy(options = {}) {
               const raw = line.slice(5).trim();
               try { line = `data: ${JSON.stringify(rewriteOutgoing(route, JSON.parse(raw)))}\n`; } catch { /* keep */ }
             }
-            res.write(line);
+            const ok = await writeStreamChunk(res, line);
+            if (!ok) return;
           }
         }
-        if (buf) res.write(buf);
-        res.end();
+        if (buf) await writeStreamChunk(res, buf);
+        if (!res.writableEnded) res.end();
         return;
       }
       if (type.includes('application/json')) {
@@ -253,8 +328,11 @@ function createMcpProxy(options = {}) {
         }
         return;
       }
-      for await (const chunk of upstream.body) res.write(chunk);
-      res.end();
+      for await (const chunk of upstream.body) {
+        const ok = await writeStreamChunk(res, chunk);
+        if (!ok) break;
+      }
+      if (!res.writableEnded) res.end();
     } finally {
       clearTimeout(timeoutId);
       req.off('close', onReqClose);
@@ -319,7 +397,7 @@ function createMcpProxy(options = {}) {
         name: s.name, url: s.url, headers: headerListToObject(s.headers),
         prefix, collisions, aliases: new Map(),
       };
-      routes.set(token, route);
+      setRoute(token, route);
       rewritten.set(s, { ...s, url: `http://127.0.0.1:${port}/m/${token}`, headers: [] });
       summary.push(`${s.name}${names ? '' : '(undiscovered)'}: ${[...collisions].filter((n) => !names || names.includes(n)).join(',') || '-'}`);
     });

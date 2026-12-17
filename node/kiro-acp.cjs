@@ -14,6 +14,7 @@ const os = require('node:os');
 const path = require('node:path');
 const readline = require('node:readline');
 const {
+  cleanupStaleTempDirs,
   killTree,
   parseListModelsJson,
   readModelCatalogCache,
@@ -214,7 +215,13 @@ function run(cliPath) {
 
   const writeToCindy = (outgoing) => {
     try {
-      process.stdout.write(JSON.stringify(restoreAliasTitles(outgoing)) + '\n');
+      const ok = process.stdout.write(JSON.stringify(restoreAliasTitles(outgoing)) + '\n');
+      if (!ok && child && child.stdout && !child.stdout.destroyed) {
+        child.stdout.pause();
+        process.stdout.once('drain', () => {
+          try { if (!child.stdout.destroyed) child.stdout.resume(); } catch { /* ignore */ }
+        });
+      }
     } catch {
       stop('SIGTERM');
     }
@@ -251,8 +258,13 @@ function run(cliPath) {
     },
   });
 
-  // Mark session activity so worker.cjs uses the 5-minute active TTL for quota queries.
+  // Mark session activity asynchronously so worker.cjs uses the 5-minute active TTL.
   touchActiveTimestamp();
+
+  // Sweep orphaned temp directories older than 24h asynchronously after startup.
+  setImmediate(() => {
+    cleanupStaleTempDirs(['cindy-kiro-remote-', 'cindy-kiro-guest-']);
+  });
 
   // Refresh per-model context windows asynchronously in the background if stale (> 30m).
   const catalogAgeMs = cachedCatalog && typeof cachedCatalog.updatedAt === 'number'
@@ -330,7 +342,8 @@ function run(cliPath) {
         touchActiveTimestamp();
       }
       const { forward } = bridge.handleClientMessage(parsed);
-      outgoingLine = JSON.stringify(forward);
+      const mcpModified = mcpProxy && parsed && SESSION_OPEN.has(parsed.method) && parsed.params && Array.isArray(parsed.params.mcpServers);
+      outgoingLine = (forward !== parsed || mcpModified) ? JSON.stringify(forward) : line;
     } catch {
       // Forward raw line if not JSON.
     }
