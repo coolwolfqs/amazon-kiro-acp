@@ -6,8 +6,8 @@
   "description": "Run Cindy tasks with the Amazon Kiro CLI (kiro-cli) installed on this computer via ACP.",
   "whenToUse": "Use when running Cindy tasks with Amazon Kiro through the locally installed kiro-cli.",
   "icon": "assets/icon.png",
-  "version": "1.3.1",
-  "releaseNotes": "1.3.1：同步 GitHub 审查与发布规范修复：修复远程建会话异步模型目录竞态、XML 过滤完整保护 ~~~ 与多反引号代码块、额度缓存按账号指纹隔离、额度刷新失败保留过期警告，补充 ja/ko 四语言清单、移除设置页 color-scheme 限制，并加固 MCP 回环代理（Host 校验、请求体上限、超时中止、前缀去重）。",
+  "version": "2.0.0",
+  "releaseNotes": "2.0.0：全面对标官方执行引擎能力并重构性能底盘：支持独立供应商与目录隔离多账号池（Google / GitHub / AWS Builder ID）、跨账号访客隔离（--cindy-guest-workspace）、远程服务并发预热重放与会话级 systemPrompt 转发、v3 轮次中并发转向（steering）与任务清单（plan）映射、设置页一键检查与原地升级 kiro-cli、本地引擎自动/v3/v2 切换、Git 关联工作树自动放行、并行探测与零解析流式代理提速、Windows 批处理安全启动与完整中英日韩四语言界面。",
   "entry": "main.js",
   "launch": "resident",
   "settingsHtml": "settings.html",
@@ -37,6 +37,7 @@
       "description": "Runs tasks with the Amazon Kiro CLI (kiro-cli) installed on this computer.",
       "protocol": "acp",
       "entry": "node/kiro-acp.cjs",
+      "standaloneProvider": true,
       "locales": {
         "zh-CN": {
           "name": "Amazon Kiro",

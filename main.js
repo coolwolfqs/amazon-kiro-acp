@@ -14,12 +14,16 @@
   var DETECT_TIMEOUT_MS = 15000;
   var MODELS_TIMEOUT_MS = 25000;
   var USAGE_TIMEOUT_MS = 20000;
+  var CLI_CHECK_TIMEOUT_MS = 25000;
+  var CLI_UPDATE_TIMEOUT_MS = 30000;
+  var CLI_UPDATE_MAX_TOTAL_MS = 300000;
   var MODELS_MIN_INTERVAL_MS = 60000;
   var MAX_MODELS = 200;
   var VALID_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
   var VALID_MODES = ['default', 'acceptEdits', 'auto', 'plan'];
   var MAX_REMEMBERED_REQUESTS = 32;
-  var KV_CACHE_VERSION = 2;
+  var MAX_CLI_LOGS = 200;
+  var KV_CACHE_VERSION = 3;
 
   var locale = 'en';
   var lastDetection = null;
@@ -30,11 +34,13 @@
   var lastDefaultMode = 'default';
   var lastUsage = null;
   var lastUsageError = null;
+  var lastCliState = { busy: false, state: 'unknown', currentVersion: null, latestVersion: null, detail: null, logs: [] };
   var lastPublish = null;
   var lastCheckedAt = 0;
   var inflightDetect = null;
   var inflightModels = null;
   var inflightUsage = null;
+  var inflightCliMaintenance = null;
   var seenRequests = [];
 
   var channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel(CHANNEL_NAME) : null;
@@ -45,12 +51,36 @@
       'chosen-path-missing': 'Configured kiro-cli path is missing. Update it in Amazon Kiro plugin settings.',
       'exec-failed': 'Failed to run kiro-cli --version. Check permissions or path in plugin settings.',
       'version-timeout': 'Timed out checking kiro-cli --version. Try again from plugin settings.',
+      'acct-google': 'Google (Kiro)',
+      'acct-github': 'GitHub (Kiro)',
+      'acct-builder-id': 'AWS Builder ID',
     },
     'zh-CN': {
       'not-installed': '请先从 https://kiro.dev/cli/ 安装 kiro-cli，并在终端运行 kiro-cli login 登录。',
       'chosen-path-missing': '设置页指定的 kiro-cli 路径已失效，请在 Amazon Kiro 插件设置中重新配置或恢复自动检测。',
       'exec-failed': '执行 kiro-cli --version 失败，请检查文件权限或在插件设置中核对路径。',
       'version-timeout': '检测 kiro-cli 版本超时，请在插件设置页重新检测。',
+      'acct-google': 'Google 账号（Kiro）',
+      'acct-github': 'GitHub 账号（Kiro）',
+      'acct-builder-id': 'AWS Builder ID（设备码）',
+    },
+    'ja': {
+      'not-installed': 'https://kiro.dev/cli/ から kiro-cli をインストールし、ターミナルで kiro-cli login を実行してください。',
+      'chosen-path-missing': '設定された kiro-cli パスが見つかりません。Amazon Kiro プラグイン設定で更新するか自動検出に戻してください。',
+      'exec-failed': 'kiro-cli --version の実行に失敗しました。権限またはプラグイン設定のパスを確認してください。',
+      'version-timeout': 'kiro-cli バージョン確認がタイムアウトしました。プラグイン設定から再試行してください。',
+      'acct-google': 'Google アカウント (Kiro)',
+      'acct-github': 'GitHub アカウント (Kiro)',
+      'acct-builder-id': 'AWS Builder ID (デバイスコード)',
+    },
+    'ko': {
+      'not-installed': 'https://kiro.dev/cli/ 에서 kiro-cli를 설치하고 터미널에서 kiro-cli login을 실행하세요.',
+      'chosen-path-missing': '설정한 kiro-cli 경로를 찾을 수 없습니다. Amazon Kiro 플러그인 설정에서 수정하거나 자동 감지로 되돌리세요.',
+      'exec-failed': 'kiro-cli --version 실행에 실패했습니다. 권한이나 플러그인 설정의 경로를 확인하세요.',
+      'version-timeout': 'kiro-cli 버전 확인 시간이 초과되었습니다. 플러그인 설정에서 다시 시도하세요.',
+      'acct-google': 'Google 계정 (Kiro)',
+      'acct-github': 'GitHub 계정 (Kiro)',
+      'acct-builder-id': 'AWS Builder ID (디바이스 코드)',
     },
   };
 
@@ -60,7 +90,18 @@
       : rawContext;
     var raw = String((ctx && (ctx.uiLocale || ctx.locale || ctx.language)) || '').trim();
     if (/^zh\b/i.test(raw)) return 'zh-CN';
+    if (/^ja\b/i.test(raw)) return 'ja';
+    if (/^ko\b/i.test(raw)) return 'ko';
     return 'en';
+  }
+
+  function localizedAccountMethods() {
+    var table = MESSAGES[locale] || MESSAGES.en;
+    return [
+      { id: 'kiro-google', label: table['acct-google'] || 'Google (Kiro)', kind: 'browser' },
+      { id: 'kiro-github', label: table['acct-github'] || 'GitHub (Kiro)', kind: 'browser' },
+      { id: 'kiro-builder-id', label: table['acct-builder-id'] || 'AWS Builder ID', kind: 'browser' },
+    ];
   }
 
   function localizedUnavailableMessage(reason) {
@@ -144,10 +185,18 @@
       defaultMode: lastDefaultMode,
       usage: lastUsage,
       usageError: lastUsageError,
+      cliState: lastCliState,
       publish: lastPublish,
       checkedAt: lastCheckedAt,
       locale: locale,
     };
+  }
+
+  function broadcastCliState(reqId) {
+    if (!channel) return;
+    var msg = { type: 'cli-state', cliState: lastCliState };
+    if (reqId) msg.reqId = reqId;
+    channel.postMessage(msg);
   }
 
   function broadcastSnapshot(reqId) {
@@ -234,7 +283,8 @@
         available: true,
         reportsUsage: true,
         remoteWorkspace: true,
-        accounts: { methods: [] },
+        guestWorkspace: true,
+        accounts: { methods: localizedAccountMethods() },
         modes: lastModes,
         defaultMode: lastDefaultMode,
       };
@@ -440,6 +490,78 @@
     return { result: result, snapshot: snapshot };
   }
 
+  async function handleEngineModeRequest(engineMode) {
+    var result;
+    try {
+      var response = await cindy.node.request({
+        method: 'setEngineMode',
+        params: { engineMode: engineMode },
+        timeoutMs: DETECT_TIMEOUT_MS,
+      });
+      result = (response && response.ok && response.result)
+        ? response.result
+        : { ok: false, error: 'worker-error', detail: (response && response.message) || 'Worker error' };
+    } catch (error) {
+      result = { ok: false, error: 'worker-error', detail: String(error && error.message ? error.message : error) };
+    }
+    var snapshot = result && result.ok ? await runDetect() : buildSnapshot();
+    return { result: result, snapshot: snapshot };
+  }
+
+  async function handleCliMaintenance(action, reqId) {
+    if (inflightCliMaintenance) return inflightCliMaintenance;
+    var isUpdate = action === 'update';
+    lastCliState = {
+      ...lastCliState,
+      busy: true,
+      op: action,
+      error: null,
+      logs: isUpdate ? [] : (lastCliState.logs || []),
+    };
+    broadcastCliState(reqId);
+
+    inflightCliMaintenance = (async function () {
+      var result;
+      try {
+        var response = await cindy.node.request({
+          method: 'cliMaintenance',
+          params: { action: action, op: action },
+          timeoutMs: isUpdate ? CLI_UPDATE_TIMEOUT_MS : CLI_CHECK_TIMEOUT_MS,
+          ...(isUpdate ? { maxTotalMs: CLI_UPDATE_MAX_TOTAL_MS } : {}),
+        });
+        result = (response && response.ok && response.result)
+          ? response.result
+          : { ok: false, state: 'unknown', error: 'worker-error', detail: (response && response.message) || 'Worker error' };
+      } catch (error) {
+        result = { ok: false, state: 'unknown', error: 'worker-error', detail: String(error && error.message ? error.message : error).slice(0, 200) };
+      }
+
+      lastCliState = {
+        ...lastCliState,
+        busy: false,
+        state: result.state || 'unknown',
+        currentVersion: result.version || result.currentVersion || (lastDetection && lastDetection.version) || null,
+        latestVersion: result.latestVersion || result.version || null,
+        detail: result.detail || null,
+        error: result.ok ? null : (result.error || 'failed'),
+        installUrl: result.installUrl || null,
+        installCommand: result.installCommand || null,
+        checkedAt: Date.now(),
+      };
+      broadcastCliState(reqId);
+
+      if (isUpdate && result && result.ok && (result.state === 'installed' || result.state === 'current')) {
+        await runDetect();
+        await refreshModels('force');
+        broadcastSnapshot();
+      }
+      return lastCliState;
+    })().finally(function () {
+      inflightCliMaintenance = null;
+    });
+    return inflightCliMaintenance;
+  }
+
   var stateLoaded = loadCachedState();
 
   if (channel) {
@@ -495,6 +617,28 @@
             broadcastSnapshot();
           }
         });
+        return;
+      }
+
+      if (data.type === 'engine-mode-request' && typeof data.engineMode === 'string') {
+        channel.postMessage({ type: 'engine-mode-ack', reqId: data.reqId });
+        if (!rememberRequest(data.reqId)) return;
+        handleEngineModeRequest(data.engineMode).then(function (outcome) {
+          channel.postMessage({
+            type: 'engine-mode-result',
+            reqId: data.reqId,
+            result: outcome.result,
+            snapshot: outcome.snapshot,
+          });
+          broadcastSnapshot();
+        });
+        return;
+      }
+
+      if (data.type === 'cli-maintenance-request' && (data.action === 'check' || data.action === 'update')) {
+        channel.postMessage({ type: 'cli-maintenance-ack', reqId: data.reqId });
+        if (!rememberRequest(data.reqId)) return;
+        handleCliMaintenance(data.action, data.reqId);
       }
     };
   }
@@ -512,12 +656,44 @@
         return;
       }
 
+      if (message.type === 'event' && message.name === 'node-notification') {
+        if (message.method === 'account-ready') {
+          stateLoaded
+            .then(runDetect)
+            .then(function () { return refreshModels('force'); })
+            .then(function () { broadcastSnapshot(); });
+          return;
+        }
+        if (message.method === 'cli-progress' && message.params && Array.isArray(message.params.events)) {
+          var logs = Array.isArray(lastCliState.logs) ? lastCliState.logs.slice() : [];
+          var lastStage = lastCliState.stage || null;
+          var lastDetail = lastCliState.detail || null;
+          for (var i = 0; i < message.params.events.length; i++) {
+            var ev = message.params.events[i];
+            if (!ev) continue;
+            if (ev.kind === 'step' && ev.message) {
+              lastStage = ev.stage || lastStage;
+              lastDetail = ev.message;
+              logs.push(ev.message);
+            } else if (ev.kind === 'log' && ev.line) {
+              logs.push(ev.line);
+            }
+          }
+          if (logs.length > MAX_CLI_LOGS) {
+            logs = logs.slice(logs.length - MAX_CLI_LOGS);
+          }
+          lastCliState = { ...lastCliState, stage: lastStage, detail: lastDetail, logs: logs };
+          broadcastCliState();
+          return;
+        }
+      }
+
       if (message.type === 'host-context-changed' && message.context) {
         var nextLocale = pickLocale(message.context);
         if (channel) channel.postMessage({ type: 'locale-changed', locale: nextLocale });
         if (nextLocale === locale) return;
         locale = nextLocale;
-        if (lastDetection && !lastDetection.available) {
+        if (lastDetection) {
           publishHarness();
         }
       }

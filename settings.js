@@ -3,6 +3,7 @@
 
   var CHANNEL_NAME = 'amazon-kiro-acp';
   var HARNESS_ID = 'kiro';
+  var VISIBILITY_COOLDOWN_MS = 30000;
   var channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel(CHANNEL_NAME) : null;
 
   var hostLocale = 'en';
@@ -11,18 +12,28 @@
   var latestSnapshot = null;
   var latestUsage = null;
   var latestUsageError = null;
+  var latestCliState = null;
   var busyDetect = false;
   var busyPath = false;
   var busyUsage = false;
+  var busyCli = false;
+  var busyEngine = false;
+  var lastVisibleDetectAt = 0;
   var activeDetectReqId = null;
   var activePathReqId = null;
   var activeUsageReqId = null;
+  var activeCliReqId = null;
+  var activeEngineReqId = null;
   var detectRetryTimer = null;
   var detectTimeoutTimer = null;
   var pathRetryTimer = null;
   var pathTimeoutTimer = null;
   var usageRetryTimer = null;
   var usageTimeoutTimer = null;
+  var cliRetryTimer = null;
+  var cliTimeoutTimer = null;
+  var engineRetryTimer = null;
+  var engineTimeoutTimer = null;
 
   var STRINGS = {
     'en': {
@@ -39,12 +50,22 @@
       modelsLabel: 'Models',
       recheck: 'Check again',
       checkingBtn: 'Checking…',
+      checkUpdate: 'Check updates',
+      checkingUpdate: 'Checking updates…',
+      runUpdate: 'Update to {version}',
+      runUpdateGeneric: 'Update kiro-cli',
+      updatingCli: 'Updating…',
+      cliUpToDate: 'kiro-cli is up to date ({version}).',
+      cliNewerAvailable: 'Update available: {current} → {latest}',
+      cliUpdated: 'Updated kiro-cli to {version}.',
+      cliMissingHint: 'Install kiro-cli via: {cmd}',
+      cliError: 'Update check failed: {detail}',
       openProviders: 'Open Model Providers',
-      providerHint: 'Manage Amazon Kiro models, quota, and default selection under Settings → Model Providers → Amazon Kiro.',
+      providerHint: 'Manage Amazon Kiro accounts, models, quota, and default selection under Settings → Model Providers → Amazon Kiro.',
       usageTitle: 'Credits & Quota',
       usageRefresh: 'Refresh quota',
       usageRefreshing: 'Refreshing…',
-      usageSignInHint: 'Sign in with kiro-cli to view credit balance.',
+      usageSignInHint: 'Sign in with kiro-cli or add an account in Model Providers to view credit balance.',
       usageLoading: 'Reading credit quota…',
       usageUnavailable: 'Quota data is currently unavailable.',
       usagePlanCredits: 'Plan credits',
@@ -53,18 +74,25 @@
       usageResetsOn: 'Resets on {date}',
       usageExpiresIn: 'Expires in {days}d',
       usageUpdatedAt: 'Updated {time}',
+      engineTitle: 'Local ACP Engine',
+      engineAuto: 'Auto (v3)',
+      engineDesc: 'Auto uses Kiro v3 engine for live context ring, /compact, mid-turn steering, and plan checklists. Switch to v2 only for legacy compatibility.',
+      engineSaved: 'Engine mode saved ({mode}). Applies to new sessions.',
+      engineError: 'Failed to update engine mode: {detail}',
       customPathTitle: 'Custom kiro-cli Path (Optional)',
-      customPathDesc: 'Leave blank for automatic detection (PATH and ~/.local/bin). Specify an absolute path if kiro-cli is installed elsewhere.',
+      customPathDesc: 'Leave blank for automatic detection (PATH, ~/.local/bin, Homebrew, Scoop, WinGet). Specify an absolute path if kiro-cli is installed elsewhere.',
+      pathPlaceholder: 'Full path to kiro-cli executable',
       savePath: 'Save path',
       savingPath: 'Validating…',
       autoDetect: 'Auto-detect',
       guideTitle: 'Configuration & Features',
-      guide1: 'Sign-in: install kiro-cli and run "kiro-cli login" in your terminal, then click "Check again" above. Credentials stay solely inside kiro-cli.',
-      guide2: 'Quota sync: queries Kiro credit balance locally without consuming credits, with 5-min active / 60-min idle caching (also visible in Model Providers & status bar).',
-      guide3: 'Context ring & /compact: maps Kiro v3 live context usage and per-model context windows (164K–1M) to Cindy, supporting one-click /compact.',
-      guide4: 'Remote calls: you can enable "Allow remote calls" above for your other computers on the same Cindy account — remote tasks automatically run in an empty temp folder with Kiro built-in local tools disabled.',
+      guide1: 'Multi-account & sign-in: add and switch isolated Kiro accounts (Google, GitHub, AWS Builder ID) under Settings → Model Providers → Amazon Kiro, or sign in via "kiro-cli login".',
+      guide2: 'Quota sync: queries Kiro credit balance locally without consuming credits, with 5-min active / 60-min idle caching, stale-while-revalidate preview, and persistent failure backoff.',
+      guide3: 'Context ring, /compact & steering: maps Kiro v3 live context usage, per-model windows (164K–1M), one-click /compact, todo checklists, and mid-turn steering to Cindy.',
+      guide4: 'Remote & guest sharing: supports both same-account remote workspaces and cross-account guest sharing with isolated home directories, MCP pre-warming, and session systemPrompt forwarding.',
+      guide5: 'CLI updates: check for updates and run one-click in-place kiro-cli upgrades directly from this page.',
       setupLink: 'Kiro CLI documentation ↗',
-      accountSignedOut: 'Not signed in (run "kiro-cli login" in terminal)',
+      accountSignedOut: 'Not signed in (add an account in Model Providers or run "kiro-cli login")',
       modelsCount: '{count} available',
       modelsEmpty: 'Not loaded yet (click "Check again" after signing in)',
       pathSaved: 'Path verified and saved.',
@@ -90,12 +118,22 @@
       modelsLabel: '可用模型',
       recheck: '重新检测',
       checkingBtn: '检测中…',
+      checkUpdate: '检查更新',
+      checkingUpdate: '检查更新中…',
+      runUpdate: '升级到 {version}',
+      runUpdateGeneric: '升级 kiro-cli',
+      updatingCli: '正在升级…',
+      cliUpToDate: 'kiro-cli 已是最新版本（{version}）。',
+      cliNewerAvailable: '发现新版本：{current} → {latest}',
+      cliUpdated: 'kiro-cli 已成功升级至 {version}。',
+      cliMissingHint: '可运行以下命令安装：{cmd}',
+      cliError: '更新检查或升级失败：{detail}',
       openProviders: '前往模型供应商',
-      providerHint: '可在「设置 → 模型供应商 → Amazon Kiro」中管理模型开关、账号余量与默认选择。',
+      providerHint: '可在「设置 → 模型供应商 → Amazon Kiro」中管理多账号池、模型开关、账号余量与默认选择。',
       usageTitle: '账号余量',
       usageRefresh: '刷新余量',
       usageRefreshing: '查询中…',
-      usageSignInHint: '请先在终端完成 kiro-cli 登录以查看信用点余量。',
+      usageSignInHint: '请先在「模型供应商」添加账号或终端登录 kiro-cli 以查看信用点余量。',
       usageLoading: '正在读取信用点余量…',
       usageUnavailable: '暂未读取到余量数据，可点击「刷新余量」重试。',
       usagePlanCredits: '套餐信用点',
@@ -104,18 +142,25 @@
       usageResetsOn: '重置日期：{date}',
       usageExpiresIn: '{days} 天后过期',
       usageUpdatedAt: '更新于 {time}',
+      engineTitle: '本机执行引擎模式',
+      engineAuto: '自动（v3）',
+      engineDesc: '自动模式优先使用 Kiro v3 引擎，完整支持实时上下文环、/compact 压缩、轮次中转向和任务清单映射；仅在兼容旧行为时切至 v2。',
+      engineSaved: '引擎模式已保存（{mode}），新会话立即生效。',
+      engineError: '保存引擎模式失败：{detail}',
       customPathTitle: '自定义 kiro-cli 路径（可选）',
-      customPathDesc: '留空将自动从系统环境变量和 ~/.local/bin 等常见目录查找；如安装在其他位置，可填写绝对路径。',
+      customPathDesc: '留空将自动从系统环境变量、~/.local/bin、Homebrew、Scoop、WinGet 等常见目录查找；如安装在其他位置可填写绝对路径。',
+      pathPlaceholder: '填写 kiro-cli 可执行文件完整路径',
       savePath: '校验并保存',
       savingPath: '校验中…',
       autoDetect: '恢复自动检测',
       guideTitle: '配置与功能说明',
-      guide1: '登录方式：安装 kiro-cli 后在终端执行 "kiro-cli login"，再点击上方「重新检测」即可；登录凭证仅由 kiro-cli 自行保管。',
-      guide2: '余量查询：通过本地指令零消耗读取套餐与赠金信用点，内置活跃 5 分钟 / 空闲 60 分钟缓存，同步显示在模型选择器与状态栏。',
-      guide3: '上下文与压缩：自动同步各模型真实上下文窗口（164K–1M）与每轮实时占用环，并支持对话页一键 /compact 压缩上下文。',
-      guide4: '允许被远程调用：打开上方宿主提供的「允许被远程调用」开关后，同账号其他电脑可免装调用本机 Kiro；远程任务会在空临时目录启动并彻底禁用 Kiro 自带读写/终端工具。',
+      guide1: '多账号池与登录：可在「设置 → 模型供应商 → Amazon Kiro」添加多个目录隔离账号（Google / GitHub / AWS Builder ID），也可继续使用终端 kiro-cli login。',
+      guide2: '余量与节流：零消耗读取套餐与赠金信用点，内置活跃 5 分钟 / 空闲 60 分钟缓存、渐进式预览与持久化失败退避。',
+      guide3: '上下文、压缩与转向：同步各模型上下文窗口（164K–1M）、实时占用环、一键 /compact、任务清单（plan）与 v3 轮次中并发转向。',
+      guide4: '远程调用与跨账号访客分享：支持同账号远程工作区与跨账号访客隔离（隐藏分享者技能与历史）、远程服务并发预热重放及会话级 systemPrompt 透传。',
+      guide5: '一键升级维护：可直接在本页检测 kiro-cli 新版本并原地升级，自动脱敏日志并回检版本。',
       setupLink: '查看 Kiro CLI 官方文档 ↗',
-      accountSignedOut: '未登录（请在终端运行 kiro-cli login）',
+      accountSignedOut: '未登录（请在模型供应商添加账号或运行 kiro-cli login）',
       modelsCount: '已发现 {count} 个模型',
       modelsEmpty: '尚未拉取到模型列表（请确认已登录后点「重新检测」）',
       pathSaved: '路径已通过校验并保存。',
@@ -126,6 +171,142 @@
       notInstalledDetail: '本机未找到 kiro-cli 可执行文件。',
       chosenMissingDetail: '已保存的路径不可用：{path}',
       sourceChosen: '（自定义）',
+    },
+    'ja': {
+      langHint: 'Cindy の表示言語に追従（一時切替プレビュー）',
+      langAuto: '自動',
+      statusTitle: 'Kiro CLI ステータス',
+      checking: '確認中…',
+      ready: '準備完了',
+      notLoggedIn: '未ログイン',
+      unavailable: '未検出',
+      versionLabel: 'バージョン',
+      pathLabel: '実行ファイル',
+      accountLabel: 'アカウント',
+      modelsLabel: '利用可能モデル',
+      recheck: '再確認',
+      checkingBtn: '確認中…',
+      checkUpdate: '更新を確認',
+      checkingUpdate: '更新確認中…',
+      runUpdate: '{version} に更新',
+      runUpdateGeneric: 'kiro-cli を更新',
+      updatingCli: '更新中…',
+      cliUpToDate: 'kiro-cli は最新です（{version}）。',
+      cliNewerAvailable: '更新が利用可能です：{current} → {latest}',
+      cliUpdated: 'kiro-cli を {version} に更新しました。',
+      cliMissingHint: 'インストールコマンド：{cmd}',
+      cliError: '更新の確認または実行に失敗しました：{detail}',
+      openProviders: 'モデルプロバイダーを開く',
+      providerHint: '「設定 → モデルプロバイダー → Amazon Kiro」で複数アカウント、モデル、クレジット残高を管理できます。',
+      usageTitle: 'クレジットと残高',
+      usageRefresh: '残高を更新',
+      usageRefreshing: '取得中…',
+      usageSignInHint: 'クレジット残高を表示するには kiro-cli でログインするかモデルプロバイダーからアカウントを追加してください。',
+      usageLoading: 'クレジット残高を読み込み中…',
+      usageUnavailable: '現在クレジット情報を取得できません。',
+      usagePlanCredits: 'プランクレジット',
+      usageRemaining: '残り {pct}%',
+      usageCreditsSummary: '残り {remaining} / {total} クレジット（使用済 {used}）',
+      usageResetsOn: 'リセット日：{date}',
+      usageExpiresIn: '残り {days} 日で失効',
+      usageUpdatedAt: '{time} に更新',
+      engineTitle: 'ローカル ACP エンジン',
+      engineAuto: '自動 (v3)',
+      engineDesc: '自動では Kiro v3 を使用し、コンテキスト表示・/compact・実行中ステアリング・計画チェックリストに対応します。互換性が必要な場合のみ v2 を選択してください。',
+      engineSaved: 'エンジン設定を保存しました（{mode}）。新しいセッションから適用されます。',
+      engineError: 'エンジン設定の保存に失敗しました：{detail}',
+      customPathTitle: 'カスタム kiro-cli パス（任意）',
+      customPathDesc: '空欄の場合は PATH、~/.local/bin、Homebrew、Scoop、WinGet などから自動検出します。別の場所にある場合は絶対パスを指定してください。',
+      pathPlaceholder: 'kiro-cli 実行ファイルのフルパス',
+      savePath: '検証して保存',
+      savingPath: '検証中…',
+      autoDetect: '自動検出に戻す',
+      guideTitle: '設定と主な機能',
+      guide1: '複数アカウント管理：モデルプロバイダーから分離された Kiro アカウント（Google / GitHub / AWS Builder ID）を追加・切替できます。',
+      guide2: '残高同期：クレジットを消費せずにローカルで残高を取得（アクティブ 5 分 / 待機 60 分キャッシュ・永続バックオフ）。',
+      guide3: 'コンテキスト・/compact・ステアリング：v3 のリアルタイム使用量、164K–1M ウィンドウ、/compact、計画リスト、ターン中ステアリングに対応。',
+      guide4: 'リモートおよびゲスト共有：同一アカウントのリモート作業に加え、スキル・履歴を完全分離するゲスト共有、MCP 事前ウォームアップ、systemPrompt 転送に対応。',
+      guide5: 'ワンクリック更新：この画面から kiro-cli の更新確認とインプレース更新を実行できます。',
+      setupLink: 'Kiro CLI 公式ドキュメント ↗',
+      accountSignedOut: '未ログイン（モデルプロバイダーで追加するか kiro-cli login を実行）',
+      modelsCount: '{count} 個利用可能',
+      modelsEmpty: '未取得（ログイン後に「再確認」をクリック）',
+      pathSaved: 'パスを検証して保存しました。',
+      pathCleared: '自動検出に戻しました。',
+      pathInvalid: 'パスの検証に失敗しました：{detail}',
+      pathEmpty: 'kiro-cli のフルパスを入力してください。',
+      timeoutErr: 'プラグインワーカーからの応答がタイムアウトしました。再試行してください。',
+      notInstalledDetail: 'このコンピューターで kiro-cli が見つかりませんでした。',
+      chosenMissingDetail: '保存されたパスが見つかりません：{path}',
+      sourceChosen: '（カスタム）',
+    },
+    'ko': {
+      langHint: 'Cindy 언어 설정을 따릅니다 (임시 미리보기 전환)',
+      langAuto: '자동',
+      statusTitle: 'Kiro CLI 상태',
+      checking: '확인 중…',
+      ready: '준비됨',
+      notLoggedIn: '로그인 안 됨',
+      unavailable: '찾을 수 없음',
+      versionLabel: '버전',
+      pathLabel: '실행 파일',
+      accountLabel: '계정',
+      modelsLabel: '사용 가능한 모델',
+      recheck: '다시 확인',
+      checkingBtn: '확인 중…',
+      checkUpdate: '업데이트 확인',
+      checkingUpdate: '업데이트 확인 중…',
+      runUpdate: '{version}(으)로 업데이트',
+      runUpdateGeneric: 'kiro-cli 업데이트',
+      updatingCli: '업데이트 중…',
+      cliUpToDate: 'kiro-cli가 최신 버전입니다 ({version}).',
+      cliNewerAvailable: '업데이트 가능: {current} → {latest}',
+      cliUpdated: 'kiro-cli가 {version}(으)로 업데이트되었습니다.',
+      cliMissingHint: '설치 명령: {cmd}',
+      cliError: '업데이트 확인/실행 실패: {detail}',
+      openProviders: '모델 공급자 열기',
+      providerHint: '「설정 → 모델 공급자 → Amazon Kiro」에서 다중 계정, 모델, 크레딧 잔액을 관리할 수 있습니다.',
+      usageTitle: '크레딧 및 잔액',
+      usageRefresh: '잔액 새로고침',
+      usageRefreshing: '조회 중…',
+      usageSignInHint: '크레딧 잔액을 보려면 모델 공급자에서 계정을 추가하거나 kiro-cli에 로그인하세요.',
+      usageLoading: '크레딧 잔액을 불러오는 중…',
+      usageUnavailable: '현재 잔액 정보를 불러올 수 없습니다.',
+      usagePlanCredits: '플랜 크레딧',
+      usageRemaining: '{pct}% 남음',
+      usageCreditsSummary: '{remaining} / {total} 크레딧 남음 (사용 {used})',
+      usageResetsOn: '초기화 날짜: {date}',
+      usageExpiresIn: '{days}일 후 만료',
+      usageUpdatedAt: '{time} 업데이트됨',
+      engineTitle: '로컬 ACP 엔진',
+      engineAuto: '자동 (v3)',
+      engineDesc: '자동 모드는 Kiro v3 엔진으로 실시간 컨텍스트 링, /compact, 진행 중 스티어링, 작업 체크리스트를 지원합니다. 하위 호환이 필요할 때만 v2로 전환하세요.',
+      engineSaved: '엔진 모드가 저장되었습니다 ({mode}). 새 세션부터 적용됩니다.',
+      engineError: '엔진 모드 저장 실패: {detail}',
+      customPathTitle: '사용자 지정 kiro-cli 경로 (선택)',
+      customPathDesc: '비워 두면 PATH, ~/.local/bin, Homebrew, Scoop, WinGet 등에서 자동 감지합니다. 다른 위치에 설치된 경우 절대 경로를 입력하세요.',
+      pathPlaceholder: 'kiro-cli 실행 파일의 전체 경로',
+      savePath: '검증 및 저장',
+      savingPath: '검증 중…',
+      autoDetect: '자동 감지 복원',
+      guideTitle: '구성 및 주요 기능',
+      guide1: '다중 계정 및 로그인: 모델 공급자에서 격리된 Kiro 계정(Google, GitHub, AWS Builder ID)을 추가하고 전환할 수 있습니다.',
+      guide2: '잔액 동기화: 크레딧 소모 없이 로컬에서 잔액을 조회하며 활성 5분 / 대기 60분 캐시와 지속 백오프를 지원합니다.',
+      guide3: '컨텍스트 링, /compact 및 스티어링: v3 실시간 컨텍스트, 모델별 창(164K–1M), 원클릭 /compact, 계획 목록 및 턴 중 스티어링을 지원합니다.',
+      guide4: '원격 및 게스트 공유: 동일 계정 원격 작업과 개인 스킬·기록을 완전 격리하는 게스트 공유, MCP 사전 워밍업 및 systemPrompt 전달을 지원합니다.',
+      guide5: '원클릭 업데이트: 이 화면에서 kiro-cli 업데이트 확인과 제자리 업그레이드를 바로 실행할 수 있습니다.',
+      setupLink: 'Kiro CLI 공식 문서 ↗',
+      accountSignedOut: '로그인 안 됨 (모델 공급자에서 추가하거나 kiro-cli login 실행)',
+      modelsCount: '{count}개 사용 가능',
+      modelsEmpty: '아직 불러오지 못함 (로그인 후 다시 확인 클릭)',
+      pathSaved: '경로가 검증되어 저장되었습니다.',
+      pathCleared: '자동 감지로 복원되었습니다.',
+      pathInvalid: '경로 검증 실패: {detail}',
+      pathEmpty: 'kiro-cli 실행 파일의 전체 경로를 입력하세요.',
+      timeoutErr: '플러그인 워커 응답 시간이 초과되었습니다. 다시 시도하세요.',
+      notInstalledDetail: '이 컴퓨터에서 kiro-cli를 찾을 수 없습니다.',
+      chosenMissingDetail: '저장된 경로가 존재하지 않습니다: {path}',
+      sourceChosen: ' (사용자 지정)',
     },
   };
 
@@ -149,7 +330,10 @@
       ? rawContext.context
       : rawContext;
     var raw = String((ctx && (ctx.uiLocale || ctx.locale || ctx.language)) || '').trim();
-    return /^zh\b/i.test(raw) ? 'zh-CN' : 'en';
+    if (/^zh\b/i.test(raw)) return 'zh-CN';
+    if (/^ja\b/i.test(raw)) return 'ja';
+    if (/^ko\b/i.test(raw)) return 'ko';
+    return 'en';
   }
 
   function syncEffectiveLocale() {
@@ -157,6 +341,8 @@
     $('btn-lang-auto').className = 'lang-btn' + (localeOverride === null ? ' active' : '');
     $('btn-lang-zh').className = 'lang-btn' + (localeOverride === 'zh-CN' ? ' active' : '');
     $('btn-lang-en').className = 'lang-btn' + (localeOverride === 'en' ? ' active' : '');
+    $('btn-lang-ja').className = 'lang-btn' + (localeOverride === 'ja' ? ' active' : '');
+    $('btn-lang-ko').className = 'lang-btn' + (localeOverride === 'ko' ? ' active' : '');
     applyStaticCopy();
   }
 
@@ -176,10 +362,8 @@
   function formatTime(ms) {
     if (typeof ms !== 'number' || !isFinite(ms) || ms <= 0) return '';
     try {
-      return new Date(ms).toLocaleTimeString(locale === 'zh-CN' ? 'zh-CN' : 'en-US', {
-        hour: '2-digit',
-        minute: '2-digit',
-      });
+      var tag = locale === 'zh-CN' ? 'zh-CN' : (locale === 'ja' ? 'ja-JP' : (locale === 'ko' ? 'ko-KR' : 'en-US'));
+      return new Date(ms).toLocaleTimeString(tag, { hour: '2-digit', minute: '2-digit' });
     } catch {
       return '';
     }
@@ -197,26 +381,53 @@
     $('btn-open-providers').textContent = t('openProviders');
     $('t-provider-hint').textContent = t('providerHint');
     $('t-usage-title').textContent = t('usageTitle');
+    $('t-engine-title').textContent = t('engineTitle');
+    $('btn-engine-auto').textContent = t('engineAuto');
+    $('t-engine-desc').textContent = t('engineDesc');
     $('t-custom-path-title').textContent = t('customPathTitle');
     $('t-custom-path-desc').textContent = t('customPathDesc');
+    $('input-path').placeholder = t('pathPlaceholder');
     $('btn-clear-path').textContent = t('autoDetect');
     $('t-guide-title').textContent = t('guideTitle');
     $('t-guide-1').textContent = t('guide1');
     $('t-guide-2').textContent = t('guide2');
     $('t-guide-3').textContent = t('guide3');
     $('t-guide-4').textContent = t('guide4');
+    $('t-guide-5').textContent = t('guide5');
     $('t-setup-link').textContent = t('setupLink');
     renderButtons();
     renderSnapshot();
+    renderCliState();
     renderUsage();
   }
 
   function renderButtons() {
-    $('btn-recheck').disabled = busyDetect || !channel;
+    var cliActive = busyCli || Boolean(latestCliState && latestCliState.busy);
+    $('btn-recheck').disabled = busyDetect || cliActive || !channel;
     $('btn-recheck').textContent = busyDetect ? t('checkingBtn') : t('recheck');
-    $('btn-save-path').disabled = busyPath || !channel;
+    $('btn-check-update').disabled = cliActive || busyPath || !channel;
+    $('btn-check-update').textContent = (cliActive && latestCliState && latestCliState.op === 'check')
+      ? t('checkingUpdate')
+      : t('checkUpdate');
+
+    var hasNewer = Boolean(latestCliState && latestCliState.state === 'newer');
+    var showUpdateBtn = hasNewer || (cliActive && latestCliState && latestCliState.op === 'update');
+    $('btn-run-update').hidden = !showUpdateBtn;
+    $('btn-run-update').disabled = cliActive || busyPath || !channel;
+    $('btn-run-update').textContent = (cliActive && latestCliState && latestCliState.op === 'update')
+      ? t('updatingCli')
+      : (latestCliState && latestCliState.latestVersion
+          ? t('runUpdate', { version: latestCliState.latestVersion })
+          : t('runUpdateGeneric'));
+
+    $('btn-save-path').disabled = busyPath || cliActive || !channel;
     $('btn-save-path').textContent = busyPath ? t('savingPath') : t('savePath');
-    $('btn-clear-path').disabled = busyPath || !channel;
+    $('btn-clear-path').disabled = busyPath || cliActive || !channel;
+
+    $('btn-engine-auto').disabled = busyEngine || !channel;
+    $('btn-engine-v3').disabled = busyEngine || !channel;
+    $('btn-engine-v2').disabled = busyEngine || !channel;
+
     var signedIn = Boolean(
       latestSnapshot &&
       latestSnapshot.detection &&
@@ -228,8 +439,8 @@
     $('btn-refresh-usage').textContent = busyUsage ? t('usageRefreshing') : t('usageRefresh');
   }
 
-  function setPathFeedback(text, kind) {
-    var el = $('path-feedback');
+  function setFeedback(elId, text, kind) {
+    var el = $(elId);
     if (!text) {
       el.hidden = true;
       el.textContent = '';
@@ -239,6 +450,54 @@
     el.hidden = false;
     el.textContent = text;
     el.className = 'feedback ' + (kind || '');
+  }
+
+  function renderCliState() {
+    var st = latestCliState;
+    var logEl = $('cli-log');
+    if (!st) {
+      setFeedback('cli-feedback', '', '');
+      logEl.hidden = true;
+      logEl.textContent = '';
+      renderButtons();
+      return;
+    }
+
+    if (st.busy) {
+      setFeedback('cli-feedback', st.detail || (st.op === 'update' ? t('updatingCli') : t('checkingUpdate')), '');
+    } else if (st.error) {
+      setFeedback('cli-feedback', t('cliError', { detail: st.detail || st.error }), 'err');
+    } else if (st.state === 'newer') {
+      setFeedback('cli-feedback', t('cliNewerAvailable', {
+        current: st.currentVersion || '?',
+        latest: st.latestVersion || '?',
+      }), 'ok');
+    } else if (st.state === 'installed') {
+      setFeedback('cli-feedback', t('cliUpdated', { version: st.currentVersion || st.latestVersion || '' }), 'ok');
+    } else if (st.state === 'current' && st.checkedAt) {
+      setFeedback('cli-feedback', t('cliUpToDate', { version: st.currentVersion || '' }), 'ok');
+    } else if (st.state === 'missing' && st.installCommand) {
+      setFeedback('cli-feedback', t('cliMissingHint', { cmd: st.installCommand }), '');
+    } else {
+      setFeedback('cli-feedback', '', '');
+    }
+
+    if (Array.isArray(st.logs) && st.logs.length > 0) {
+      logEl.hidden = false;
+      logEl.textContent = st.logs.join('\n');
+      logEl.scrollTop = logEl.scrollHeight;
+    } else {
+      logEl.hidden = true;
+      logEl.textContent = '';
+    }
+    renderButtons();
+  }
+
+  function renderEngineMode(mode) {
+    var active = mode === 'v3' || mode === 'v2' ? mode : 'auto';
+    $('btn-engine-auto').className = 'seg-btn' + (active === 'auto' ? ' active' : '');
+    $('btn-engine-v3').className = 'seg-btn' + (active === 'v3' ? ' active' : '');
+    $('btn-engine-v2').className = 'seg-btn' + (active === 'v2' ? ' active' : '');
   }
 
   function buildQuotaRow(title, pct, leftText, rightText) {
@@ -394,6 +653,11 @@
       latestUsage = latestSnapshot.usage;
       latestUsageError = latestSnapshot.usageError || null;
     }
+    if (latestSnapshot.cliState && !latestCliState) {
+      latestCliState = latestSnapshot.cliState;
+      renderCliState();
+    }
+    renderEngineMode(det.engineMode || 'auto');
 
     if (det.available && acct.signedIn) {
       badge.className = 'badge ok';
@@ -458,30 +722,16 @@
     renderUsage();
   }
 
-  function clearDetectTimers() {
-    clearInterval(detectRetryTimer);
-    clearTimeout(detectTimeoutTimer);
-    detectRetryTimer = null;
-    detectTimeoutTimer = null;
-  }
-
-  function clearPathTimers() {
-    clearInterval(pathRetryTimer);
-    clearTimeout(pathTimeoutTimer);
-    pathRetryTimer = null;
-    pathTimeoutTimer = null;
-  }
-
-  function clearUsageTimers() {
-    clearInterval(usageRetryTimer);
-    clearTimeout(usageTimeoutTimer);
-    usageRetryTimer = null;
-    usageTimeoutTimer = null;
+  function clearTimerPair(retryRef, timeoutRef) {
+    clearInterval(retryRef);
+    clearTimeout(timeoutRef);
   }
 
   function requestDetect(forceModels) {
     if (!channel) return;
-    clearDetectTimers();
+    clearTimerPair(detectRetryTimer, detectTimeoutTimer);
+    detectRetryTimer = null;
+    detectTimeoutTimer = null;
     busyDetect = true;
     activeDetectReqId = makeReqId();
     renderButtons();
@@ -499,7 +749,9 @@
     send();
     detectRetryTimer = setInterval(send, 600);
     detectTimeoutTimer = setTimeout(function () {
-      clearDetectTimers();
+      clearTimerPair(detectRetryTimer, detectTimeoutTimer);
+      detectRetryTimer = null;
+      detectTimeoutTimer = null;
       busyDetect = false;
       activeDetectReqId = null;
       renderButtons();
@@ -510,7 +762,9 @@
 
   function requestUsage(force) {
     if (!channel) return;
-    clearUsageTimers();
+    clearTimerPair(usageRetryTimer, usageTimeoutTimer);
+    usageRetryTimer = null;
+    usageTimeoutTimer = null;
     busyUsage = true;
     activeUsageReqId = makeReqId();
     renderUsage();
@@ -523,7 +777,9 @@
     send();
     usageRetryTimer = setInterval(send, 600);
     usageTimeoutTimer = setTimeout(function () {
-      clearUsageTimers();
+      clearTimerPair(usageRetryTimer, usageTimeoutTimer);
+      usageRetryTimer = null;
+      usageTimeoutTimer = null;
       busyUsage = false;
       activeUsageReqId = null;
       latestUsageError = t('timeoutErr');
@@ -533,10 +789,12 @@
 
   function requestPathChange(op, value) {
     if (!channel) return;
-    clearPathTimers();
+    clearTimerPair(pathRetryTimer, pathTimeoutTimer);
+    pathRetryTimer = null;
+    pathTimeoutTimer = null;
     busyPath = true;
     activePathReqId = makeReqId();
-    setPathFeedback('', '');
+    setFeedback('path-feedback', '', '');
     renderButtons();
 
     var payload = { type: 'path-request', reqId: activePathReqId, op: op };
@@ -549,12 +807,77 @@
     send();
     pathRetryTimer = setInterval(send, 600);
     pathTimeoutTimer = setTimeout(function () {
-      clearPathTimers();
+      clearTimerPair(pathRetryTimer, pathTimeoutTimer);
+      pathRetryTimer = null;
+      pathTimeoutTimer = null;
       busyPath = false;
       activePathReqId = null;
       renderButtons();
-      setPathFeedback(t('timeoutErr'), 'err');
+      setFeedback('path-feedback', t('timeoutErr'), 'err');
     }, 20000);
+  }
+
+  function requestEngineMode(mode) {
+    if (!channel) return;
+    clearTimerPair(engineRetryTimer, engineTimeoutTimer);
+    engineRetryTimer = null;
+    engineTimeoutTimer = null;
+    busyEngine = true;
+    activeEngineReqId = makeReqId();
+    setFeedback('engine-feedback', '', '');
+    renderButtons();
+
+    var payload = { type: 'engine-mode-request', reqId: activeEngineReqId, engineMode: mode };
+    var send = function () {
+      fetch('/wake').catch(function () {});
+      channel.postMessage(payload);
+    };
+    send();
+    engineRetryTimer = setInterval(send, 600);
+    engineTimeoutTimer = setTimeout(function () {
+      clearTimerPair(engineRetryTimer, engineTimeoutTimer);
+      engineRetryTimer = null;
+      engineTimeoutTimer = null;
+      busyEngine = false;
+      activeEngineReqId = null;
+      renderButtons();
+      setFeedback('engine-feedback', t('timeoutErr'), 'err');
+    }, 20000);
+  }
+
+  function requestCliMaintenance(action) {
+    if (!channel) return;
+    clearTimerPair(cliRetryTimer, cliTimeoutTimer);
+    cliRetryTimer = null;
+    cliTimeoutTimer = null;
+    busyCli = true;
+    activeCliReqId = makeReqId();
+    latestCliState = {
+      ...(latestCliState || {}),
+      busy: true,
+      op: action,
+      error: null,
+      logs: action === 'update' ? [] : ((latestCliState && latestCliState.logs) || []),
+    };
+    renderCliState();
+
+    var payload = { type: 'cli-maintenance-request', reqId: activeCliReqId, action: action };
+    var send = function () {
+      fetch('/wake').catch(function () {});
+      channel.postMessage(payload);
+    };
+    send();
+    cliRetryTimer = setInterval(send, 600);
+    cliTimeoutTimer = setTimeout(function () {
+      clearTimerPair(cliRetryTimer, cliTimeoutTimer);
+      cliRetryTimer = null;
+      cliTimeoutTimer = null;
+      busyCli = false;
+      activeCliReqId = null;
+      if (latestCliState) latestCliState.busy = false;
+      setFeedback('cli-feedback', t('timeoutErr'), 'err');
+      renderButtons();
+    }, action === 'update' ? 300000 : 30000);
   }
 
   if (channel) {
@@ -576,7 +899,9 @@
 
       if (data.type === 'detect-result' && data.snapshot) {
         if (data.reqId && data.reqId === activeDetectReqId) {
-          clearDetectTimers();
+          clearTimerPair(detectRetryTimer, detectTimeoutTimer);
+          detectRetryTimer = null;
+          detectTimeoutTimer = null;
           busyDetect = false;
           activeDetectReqId = null;
           renderButtons();
@@ -602,7 +927,9 @@
 
       if (data.type === 'usage-result') {
         if (data.reqId && data.reqId === activeUsageReqId) {
-          clearUsageTimers();
+          clearTimerPair(usageRetryTimer, usageTimeoutTimer);
+          usageRetryTimer = null;
+          usageTimeoutTimer = null;
           busyUsage = false;
           activeUsageReqId = null;
         }
@@ -619,7 +946,9 @@
       }
 
       if (data.type === 'path-result' && data.reqId === activePathReqId) {
-        clearPathTimers();
+        clearTimerPair(pathRetryTimer, pathTimeoutTimer);
+        pathRetryTimer = null;
+        pathTimeoutTimer = null;
         busyPath = false;
         activePathReqId = null;
         renderButtons();
@@ -630,44 +959,83 @@
         if (data.result && data.result.ok) {
           if (data.result.cliPath) {
             $('input-path').value = data.result.cliPath;
-            setPathFeedback(t('pathSaved'), 'ok');
+            setFeedback('path-feedback', t('pathSaved'), 'ok');
           } else {
             $('input-path').value = '';
-            setPathFeedback(t('pathCleared'), 'ok');
+            setFeedback('path-feedback', t('pathCleared'), 'ok');
           }
         } else {
           var detail = (data.result && (data.result.detail || data.result.error)) || 'Unknown error';
-          setPathFeedback(t('pathInvalid', { detail: detail }), 'err');
+          setFeedback('path-feedback', t('pathInvalid', { detail: detail }), 'err');
         }
+        return;
+      }
+
+      if (data.type === 'engine-mode-ack' && data.reqId === activeEngineReqId) {
+        clearInterval(engineRetryTimer);
+        engineRetryTimer = null;
+        return;
+      }
+
+      if (data.type === 'engine-mode-result' && data.reqId === activeEngineReqId) {
+        clearTimerPair(engineRetryTimer, engineTimeoutTimer);
+        engineRetryTimer = null;
+        engineTimeoutTimer = null;
+        busyEngine = false;
+        activeEngineReqId = null;
+        if (data.snapshot) {
+          latestSnapshot = data.snapshot;
+          renderSnapshot();
+        }
+        if (data.result && data.result.ok) {
+          renderEngineMode(data.result.engineMode);
+          setFeedback('engine-feedback', t('engineSaved', { mode: data.result.engineMode }), 'ok');
+        } else {
+          setFeedback('engine-feedback', t('engineError', { detail: (data.result && data.result.detail) || 'error' }), 'err');
+        }
+        renderButtons();
+        return;
+      }
+
+      if (data.type === 'cli-maintenance-ack' && data.reqId === activeCliReqId) {
+        clearInterval(cliRetryTimer);
+        cliRetryTimer = null;
+        return;
+      }
+
+      if (data.type === 'cli-state' && data.cliState) {
+        latestCliState = data.cliState;
+        if (!data.cliState.busy && (busyCli || (data.reqId && data.reqId === activeCliReqId))) {
+          clearTimerPair(cliRetryTimer, cliTimeoutTimer);
+          cliRetryTimer = null;
+          cliTimeoutTimer = null;
+          busyCli = false;
+          activeCliReqId = null;
+        }
+        renderCliState();
       }
     });
   }
 
-  $('btn-lang-auto').addEventListener('click', function () {
-    localeOverride = null;
-    syncEffectiveLocale();
-  });
-  $('btn-lang-zh').addEventListener('click', function () {
-    localeOverride = 'zh-CN';
-    syncEffectiveLocale();
-  });
-  $('btn-lang-en').addEventListener('click', function () {
-    localeOverride = 'en';
-    syncEffectiveLocale();
-  });
+  $('btn-lang-auto').addEventListener('click', function () { localeOverride = null; syncEffectiveLocale(); });
+  $('btn-lang-zh').addEventListener('click', function () { localeOverride = 'zh-CN'; syncEffectiveLocale(); });
+  $('btn-lang-en').addEventListener('click', function () { localeOverride = 'en'; syncEffectiveLocale(); });
+  $('btn-lang-ja').addEventListener('click', function () { localeOverride = 'ja'; syncEffectiveLocale(); });
+  $('btn-lang-ko').addEventListener('click', function () { localeOverride = 'ko'; syncEffectiveLocale(); });
 
-  $('btn-recheck').addEventListener('click', function () {
-    requestDetect(true);
-  });
+  $('btn-recheck').addEventListener('click', function () { requestDetect(true); });
+  $('btn-check-update').addEventListener('click', function () { requestCliMaintenance('check'); });
+  $('btn-run-update').addEventListener('click', function () { requestCliMaintenance('update'); });
+  $('btn-refresh-usage').addEventListener('click', function () { requestUsage(true); });
 
-  $('btn-refresh-usage').addEventListener('click', function () {
-    requestUsage(true);
-  });
+  $('btn-engine-auto').addEventListener('click', function () { requestEngineMode('auto'); });
+  $('btn-engine-v3').addEventListener('click', function () { requestEngineMode('v3'); });
+  $('btn-engine-v2').addEventListener('click', function () { requestEngineMode('v2'); });
 
   $('btn-save-path').addEventListener('click', function () {
     var val = String($('input-path').value || '').trim();
     if (!val) {
-      setPathFeedback(t('pathEmpty'), 'err');
+      setFeedback('path-feedback', t('pathEmpty'), 'err');
       return;
     }
     requestPathChange('set', val);
@@ -704,16 +1072,22 @@
     .then(function (ctx) {
       if (ctx) hostLocale = pickLocale(ctx);
       syncEffectiveLocale();
+      lastVisibleDetectAt = Date.now();
       requestDetect(false);
     })
     .catch(function () {
       syncEffectiveLocale();
+      lastVisibleDetectAt = Date.now();
       requestDetect(false);
     });
 
   document.addEventListener('visibilitychange', function () {
     if (document.visibilityState === 'visible') {
-      requestDetect(false);
+      var now = Date.now();
+      if (now - lastVisibleDetectAt >= VISIBILITY_COOLDOWN_MS && !busyDetect && !busyCli) {
+        lastVisibleDetectAt = now;
+        requestDetect(false);
+      }
     }
   });
 })();

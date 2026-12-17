@@ -34,11 +34,16 @@
  *        `_kiro/session/compact` with `_meta.cindy.compacted: true`.
  */
 
+const fs = require('node:fs');
+const path = require('node:path');
+
 const ASYNC_CONFIG_WAIT_MS = 5000;
 const MAX_TRANSIENT_RETRIES = 2;
 const DEFAULT_RETRY_DELAYS_MS = Object.freeze([1500, 3000]);
 const MAX_RETRY_AFTER_MS = 15000;
 const MAX_TRACKED_SESSIONS = 64;
+const MAX_SYSTEM_PROMPT_BYTES = 32 * 1024;
+const MAX_WORKTREE_DEPTH = 32;
 const DEFAULT_CONTEXT_WINDOW_FALLBACK = 200000;
 const BUILTIN_CONTEXT_WINDOWS = Object.freeze({
   'auto': 1000000,
@@ -260,15 +265,181 @@ const REMOTE_TOOL_KIND_MAP = Object.freeze({
   Read: 'read',
   Write: 'edit',
   Edit: 'edit',
+  MultiEdit: 'edit',
   NotebookEdit: 'edit',
+  Glob: 'search',
+  Grep: 'search',
+  LS: 'read',
   WebFetch: 'fetch',
+  WebSearch: 'search',
+  TodoWrite: 'other',
+  AskUserQuestion: 'other',
 });
 
-function restoreRemoteToolFields(toolObj) {
+function detectDefaultShellType() {
+  if (process.platform === 'win32') return 'powershell';
+  const sh = String(process.env.SHELL || '').trim();
+  const base = sh ? path.basename(sh).toLowerCase() : '';
+  if (base === 'zsh' || base === 'bash' || base === 'fish' || base === 'sh') return base;
+  return process.platform === 'darwin' ? 'zsh' : 'bash';
+}
+
+function escapeRuleExpansion(text) {
+  return String(text || '').replace(/@\[/g, '@\\[');
+}
+
+/**
+ * Validate and flatten Cindy's session-level `systemPrompt` parameter.
+ * Follows Cindy ACP contract: `{ mode: 'append', content: [{ type: 'text', text }] }` <= 32 KiB.
+ */
+function parseClientSystemPrompt(raw) {
+  if (raw === undefined || raw === null) return { ok: true, text: null };
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, message: 'Invalid systemPrompt: expected an object.' };
+  }
+  if (raw.mode !== 'append') {
+    return { ok: false, message: 'Invalid systemPrompt: mode must be "append".' };
+  }
+  const blocks = Array.isArray(raw.content)
+    ? raw.content
+    : (Array.isArray(raw.blocks) ? raw.blocks : null);
+  if (!blocks || blocks.length === 0) {
+    return { ok: false, message: 'Invalid systemPrompt: content must be a non-empty array of text blocks.' };
+  }
+  const parts = [];
+  for (const block of blocks) {
+    if (!block || typeof block !== 'object' || block.type !== 'text' || typeof block.text !== 'string') {
+      return { ok: false, message: 'Invalid systemPrompt: every block must have type "text" and string text.' };
+    }
+    parts.push(block.text);
+  }
+  const combined = parts.join('\n').trim();
+  if (!combined) {
+    return { ok: false, message: 'Invalid systemPrompt: combined text must not be empty.' };
+  }
+  if (Buffer.byteLength(combined, 'utf8') > MAX_SYSTEM_PROMPT_BYTES) {
+    return { ok: false, message: `Invalid systemPrompt: exceeds ${MAX_SYSTEM_PROMPT_BYTES} byte limit.` };
+  }
+  return { ok: true, text: escapeRuleExpansion(combined) };
+}
+
+/**
+ * Resolve verified common `.git` directories for linked Git worktrees so
+ * sandboxed local git commands work without trusting forged `.git` pointers.
+ */
+function resolveWorktreeGitDirs(cwd) {
+  if (typeof cwd !== 'string' || !cwd.trim() || !path.isAbsolute(cwd)) return [];
+  let dir;
+  try {
+    dir = fs.realpathSync(cwd);
+  } catch {
+    return [];
+  }
+  for (let depth = 0; depth < MAX_WORKTREE_DEPTH; depth += 1) {
+    const dotGit = path.join(dir, '.git');
+    try {
+      const st = fs.lstatSync(dotGit);
+      if (st.isDirectory()) return [];
+      if (st.isFile()) {
+        const content = fs.readFileSync(dotGit, 'utf8').trim();
+        const match = content.match(/^gitdir:\s*(.+)$/i);
+        if (!match) return [];
+        const rawGitDir = match[1].trim();
+        const resolvedGitDir = fs.realpathSync(path.isAbsolute(rawGitDir) ? rawGitDir : path.resolve(dir, rawGitDir));
+        const backPointerPath = path.join(resolvedGitDir, 'gitdir');
+        const commonPointerPath = path.join(resolvedGitDir, 'commondir');
+        if (!fs.existsSync(backPointerPath) || !fs.existsSync(commonPointerPath)) return [];
+        const backPointer = fs.readFileSync(backPointerPath, 'utf8').trim();
+        const resolvedBack = fs.realpathSync(path.isAbsolute(backPointer) ? backPointer : path.resolve(resolvedGitDir, backPointer));
+        const resolvedDotGit = fs.realpathSync(dotGit);
+        if (resolvedBack !== resolvedDotGit) return [];
+
+        const commonRel = fs.readFileSync(commonPointerPath, 'utf8').trim();
+        const resolvedCommon = fs.realpathSync(path.isAbsolute(commonRel) ? commonRel : path.resolve(resolvedGitDir, commonRel));
+        const worktreesDir = path.join(resolvedCommon, 'worktrees');
+        if (
+          !fs.existsSync(path.join(resolvedCommon, 'HEAD')) ||
+          !fs.existsSync(path.join(resolvedCommon, 'objects')) ||
+          !fs.existsSync(worktreesDir)
+        ) {
+          return [];
+        }
+        const relToWorktrees = path.relative(worktreesDir, resolvedGitDir);
+        if (!relToWorktrees || relToWorktrees.startsWith('..') || path.isAbsolute(relToWorktrees)) {
+          return [];
+        }
+        return [resolvedCommon];
+      }
+    } catch {
+      return [];
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return [];
+}
+
+function mapTodoStatusToPlan(rawStatus) {
+  const s = String(rawStatus || '').trim().toLowerCase();
+  if (s === 'done' || s === 'completed' || s === 'complete' || s === 'skipped' || s === 'cancelled' || s === 'canceled') {
+    return 'completed';
+  }
+  if (s === 'in_progress' || s === 'inprogress' || s === 'running' || s === 'active') {
+    return 'in_progress';
+  }
+  return 'pending';
+}
+
+function extractPlanUpdateFromTodoToolCall(sessionId, update) {
+  if (!sessionId || !update || typeof update !== 'object') return null;
+  const title = String(update.title || update.name || '').trim().toLowerCase();
+  if (title !== 'todo_list' && title !== 'todo' && !title.endsWith('/todo_list') && !title.endsWith('/todowrite') && title !== 'todowrite') {
+    return null;
+  }
+  const input = asRecord(update.rawInput);
+  const rawItems = Array.isArray(input.tasks)
+    ? input.tasks
+    : (Array.isArray(input.todos)
+        ? input.todos
+        : (Array.isArray(input.items)
+            ? input.items
+            : (Array.isArray(input.steps) ? input.steps : null)));
+  if (!rawItems || rawItems.length === 0) return null;
+  const entries = [];
+  for (const item of rawItems) {
+    if (!item || typeof item !== 'object') continue;
+    const content = asNonEmptyString(item.task_description || item.content || item.title || item.description || item.text);
+    if (!content) continue;
+    entries.push({
+      content: content.slice(0, 300),
+      priority: 'medium',
+      status: mapTodoStatusToPlan(item.status || (item.completed === true ? 'completed' : 'pending')),
+    });
+  }
+  if (entries.length === 0) return null;
+  return {
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: {
+      sessionId,
+      update: {
+        sessionUpdate: 'plan',
+        entries,
+      },
+    },
+  };
+}
+
+function restoreRemoteToolFields(toolObj, restoreAliasTitle) {
   if (!toolObj || typeof toolObj !== 'object') return toolObj;
-  const title = typeof toolObj.title === 'string' ? toolObj.title : '';
-  const match = title.match(/^@cindy_exec\/(.+)$/);
-  if (!match) return toolObj;
+  const rawTitle = typeof toolObj.title === 'string' ? toolObj.title : '';
+  const unaliased = typeof restoreAliasTitle === 'function' ? restoreAliasTitle(rawTitle) : rawTitle;
+  const match = unaliased.match(/^@cindy_exec\/(.+)$/);
+  if (!match) {
+    if (unaliased !== rawTitle) return { ...toolObj, title: unaliased };
+    return toolObj;
+  }
   const restoredTitle = match[1];
   const next = { ...toolObj, title: restoredTitle };
   if ((!next.kind || next.kind === 'other') && REMOTE_TOOL_KIND_MAP[restoredTitle]) {
@@ -283,9 +454,10 @@ function isAllowedRemoteToolCall(toolObj, allowedMcpServers) {
   const title = typeof obj.title === 'string' ? obj.title : '';
 
   // Kiro v3 lazy MCP tool loader ("Tool Load" with rawInput.id = "tool::<server>::<tool>")
+  // Fail closed if rawInput.id is missing or does not match an allowed MCP server.
   if (title === 'Tool Load') {
     const rawId = asNonEmptyString(asRecord(obj.rawInput).id);
-    if (!rawId) return true;
+    if (!rawId) return false;
     const m = rawId.match(/^tool::([^:]+)::/);
     if (!m) return false;
     return allowedMcpServers.has(m[1]);
@@ -775,8 +947,15 @@ function createBridgeState(emitCallback, options = {}) {
   const remoteWorkspace = options.remoteWorkspace && typeof options.remoteWorkspace === 'object'
     ? options.remoteWorkspace
     : null;
+  const guestWorkspace = Boolean(options.guestWorkspace);
+  const restoreAliasTitle = typeof options.restoreTitle === 'function' ? options.restoreTitle : null;
+  const shellType = typeof options.shellType === 'string' && options.shellType.trim()
+    ? options.shellType.trim()
+    : detectDefaultShellType();
   const onRemoteViolation = typeof options.onRemoteViolation === 'function' ? options.onRemoteViolation : null;
   const allowedRemoteMcpServers = new Set();
+  const seenRemoteToolCalls = new Set();
+  const seenPlanDigests = new Map();
   const contextWindows = new Map(Object.entries(BUILTIN_CONTEXT_WINDOWS));
   if (options.contextWindows && typeof options.contextWindows === 'object') {
     const entries = options.contextWindows instanceof Map
@@ -806,6 +985,7 @@ function createBridgeState(emitCallback, options = {}) {
   const earlyConfigOptions = new Map();
   let modeDefaultIsVibe = false;
   let supportsKiroCompact = Boolean(options.supportsKiroCompact);
+  let supportsKiroSteering = Boolean(options.supportsKiroSteering);
   let deferredSessionOpen = null;
   let activePrompt = null;
   let internalPromptSeq = 0;
@@ -973,7 +1153,7 @@ function createBridgeState(emitCallback, options = {}) {
         if (onRemoteViolation) onRemoteViolation(reason);
         return [];
       }
-      const restored = restoreRemoteToolFields(toolCall);
+      const restored = restoreRemoteToolFields(toolCall, restoreAliasTitle);
       if (restored !== toolCall) {
         return [{
           ...msg,
@@ -1102,13 +1282,29 @@ function createBridgeState(emitCallback, options = {}) {
         activePrompt.hadToolCall = true;
       }
       if (remoteWorkspace) {
-        if (update.sessionUpdate === 'tool_call' && !isAllowedRemoteToolCall(update, allowedRemoteMcpServers)) {
-          const reason = `[kiro-acp] Remote workspace violation: blocked non-MCP tool_call "${update.title || 'unknown'}".`;
-          if (logStderr) logStderr(reason);
-          if (onRemoteViolation) onRemoteViolation(reason);
-          return [];
+        const callId = asNonEmptyString(update.toolCallId);
+        const hasIdentityFields = Boolean(
+          (typeof update.title === 'string' && update.title.trim()) ||
+          asNonEmptyString(asRecord(asRecord(update._meta).kiro).serverName) ||
+          asNonEmptyString(asRecord(asRecord(asRecord(update._meta).kiro).consent).resource),
+        );
+        const mustValidate = update.sessionUpdate === 'tool_call' || hasIdentityFields || (callId && !seenRemoteToolCalls.has(callId));
+        if (mustValidate) {
+          if (!isAllowedRemoteToolCall(update, allowedRemoteMcpServers)) {
+            const reason = `[kiro-acp] Remote workspace violation: blocked non-MCP ${update.sessionUpdate} "${update.title || 'unknown'}".`;
+            if (logStderr) logStderr(reason);
+            if (onRemoteViolation) onRemoteViolation(reason);
+            return [];
+          }
+          if (callId) {
+            seenRemoteToolCalls.add(callId);
+            if (seenRemoteToolCalls.size > 2000) {
+              const first = seenRemoteToolCalls.values().next().value;
+              if (first !== undefined) seenRemoteToolCalls.delete(first);
+            }
+          }
         }
-        const restored = restoreRemoteToolFields(update);
+        const restored = restoreRemoteToolFields(update, restoreAliasTitle);
         if (restored !== update) {
           return [{
             ...msg,
@@ -1117,6 +1313,19 @@ function createBridgeState(emitCallback, options = {}) {
               update: restored,
             },
           }];
+        }
+      } else if (sessionId) {
+        const planNotif = extractPlanUpdateFromTodoToolCall(sessionId, update);
+        if (planNotif) {
+          const digest = JSON.stringify(planNotif.params.update.entries);
+          if (seenPlanDigests.get(sessionId) !== digest) {
+            seenPlanDigests.set(sessionId, digest);
+            if (seenPlanDigests.size > MAX_TRACKED_SESSIONS) {
+              const oldestKey = seenPlanDigests.keys().next().value;
+              if (oldestKey !== undefined) seenPlanDigests.delete(oldestKey);
+            }
+            return [msg, planNotif];
+          }
         }
       }
     }
@@ -1193,6 +1402,15 @@ function createBridgeState(emitCallback, options = {}) {
       return { forward: msg };
     }
 
+    if (hasId && guestWorkspace && method === 'session/list') {
+      emit({
+        jsonrpc: '2.0',
+        id: msg.id,
+        error: { code: -32601, message: 'session/list is disabled in guest workspace mode' },
+      });
+      return { forward: null };
+    }
+
     if (method === 'session/cancel') {
       const params = asRecord(msg.params);
       const sessionId = asNonEmptyString(params.sessionId);
@@ -1208,6 +1426,56 @@ function createBridgeState(emitCallback, options = {}) {
         }
       }
       return { forward: msg };
+    }
+
+    if (hasId && method === '_session/steering') {
+      const params = asRecord(msg.params);
+      const sessionId = asNonEmptyString(params.sessionId);
+      const promptBlocks = Array.isArray(params.prompt)
+        ? params.prompt
+        : (Array.isArray(params.content) ? params.content : null);
+      if (!supportsKiroSteering || !activePrompt || !sessionId || activePrompt.sessionId !== sessionId || activePrompt.cancelled) {
+        emit({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { outcome: 'promptRequired', reason: 'noRunningTurn' },
+        });
+        return { forward: null };
+      }
+      if (!promptBlocks || promptBlocks.length === 0) {
+        emit({
+          jsonrpc: '2.0',
+          id: msg.id,
+          error: { code: -32602, message: 'Steering request requires a non-empty prompt array.' },
+        });
+        return { forward: null };
+      }
+      clearPromptRetryTimer(activePrompt);
+      const steerId = `kiro-acp-steer-${++internalPromptSeq}`;
+      const steerKey = idKey(steerId);
+      activePrompt.pendingRequestKeys.add(steerKey);
+      activePrompt.latestRequestId = steerId;
+      activePrompt.latestRequestIdKey = steerKey;
+      activePrompt.currentRequestId = steerId;
+      activePrompt.currentRequestIdKey = steerKey;
+      activePrompt.sawLeakedToolXml = false;
+      activePrompt.streamFilter = createLeakedXmlStreamFilter();
+      emit({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: { outcome: 'injected' },
+      });
+      return {
+        forward: {
+          jsonrpc: '2.0',
+          id: steerId,
+          method: 'session/prompt',
+          params: {
+            sessionId,
+            prompt: promptBlocks,
+          },
+        },
+      };
     }
 
     if (hasId && method === 'session/prompt') {
@@ -1239,10 +1507,14 @@ function createBridgeState(emitCallback, options = {}) {
           sessionState.sawUsageDuringCompact = false;
         }
         clearPromptRetryTimer(activePrompt);
+        const initialKey = idKey(msg.id);
         activePrompt = {
           clientId: msg.id,
           currentRequestId: msg.id,
-          currentRequestIdKey: idKey(msg.id),
+          currentRequestIdKey: initialKey,
+          latestRequestId: msg.id,
+          latestRequestIdKey: initialKey,
+          pendingRequestKeys: new Set([initialKey]),
           sessionId,
           originalParams: params,
           streamFilter: createLeakedXmlStreamFilter(),
@@ -1262,12 +1534,26 @@ function createBridgeState(emitCallback, options = {}) {
 
     if (hasId && (method === 'session/new' || method === 'session/load' || method === 'session/resume')) {
       const params = asRecord(msg.params);
+      let systemPromptText = null;
+      if (params.systemPrompt !== undefined) {
+        const sp = parseClientSystemPrompt(params.systemPrompt);
+        if (!sp.ok) {
+          emit({
+            jsonrpc: '2.0',
+            id: msg.id,
+            error: { code: -32602, message: sp.message },
+          });
+          return { forward: null };
+        }
+        systemPromptText = sp.text;
+      }
       pendingSessionOpens.set(idKey(msg.id), {
         method,
         requestedSessionId: asNonEmptyString(params.sessionId),
       });
       if (remoteWorkspace) {
         allowedRemoteMcpServers.clear();
+        seenRemoteToolCalls.clear();
         const servers = Array.isArray(params.mcpServers) ? params.mcpServers : [];
         for (const srv of servers) {
           if (srv && typeof srv.name === 'string' && srv.name.trim()) {
@@ -1275,15 +1561,35 @@ function createBridgeState(emitCallback, options = {}) {
           }
         }
         if (typeof remoteWorkspace.writeAgentConfig === 'function') {
-          remoteWorkspace.writeAgentConfig(Array.from(allowedRemoteMcpServers));
+          remoteWorkspace.writeAgentConfig(Array.from(allowedRemoteMcpServers), systemPromptText);
+        }
+        const cleanParams = { ...params, cwd: remoteWorkspace.dir };
+        delete cleanParams.systemPrompt;
+        return {
+          forward: {
+            ...msg,
+            params: cleanParams,
+          },
+        };
+      }
+      // Local session: attach verified linked Git worktree common dirs if present.
+      const worktreeDirs = resolveWorktreeGitDirs(params.cwd);
+      const hasSystemPromptField = Object.prototype.hasOwnProperty.call(params, 'systemPrompt');
+      if (worktreeDirs.length > 0 || hasSystemPromptField) {
+        const cleanParams = { ...params };
+        delete cleanParams.systemPrompt;
+        if (worktreeDirs.length > 0) {
+          const existing = Array.isArray(cleanParams.additionalDirectories) ? cleanParams.additionalDirectories : [];
+          const merged = existing.slice();
+          for (const d of worktreeDirs) {
+            if (!merged.includes(d)) merged.push(d);
+          }
+          cleanParams.additionalDirectories = merged;
         }
         return {
           forward: {
             ...msg,
-            params: {
-              ...params,
-              cwd: remoteWorkspace.dir,
-            },
+            params: cleanParams,
           },
         };
       }
@@ -1341,6 +1647,19 @@ function createBridgeState(emitCallback, options = {}) {
 
   function handleAgentMessage(msg) {
     if (!msg || typeof msg !== 'object') return { toClient: [msg], toAgent: [] };
+
+    // Auto-answer Kiro v3 server-to-client `_kiro/terminal/shell_type` requests
+    // directly so Cindy never sees an unknown extension method and v3 session/new never stalls.
+    if (msg.method === '_kiro/terminal/shell_type' && msg.id !== undefined && msg.id !== null) {
+      return {
+        toClient: [],
+        toAgent: [{
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { shellType },
+        }],
+      };
+    }
 
     if (deferredSessionOpen) {
       if (
@@ -1401,10 +1720,46 @@ function createBridgeState(emitCallback, options = {}) {
     if (key && pendingInitializeIds.has(key)) {
       pendingInitializeIds.delete(key);
       const kiroCaps = asRecord(asRecord(asRecord(asRecord(msg.result).agentCapabilities)._meta).kiro);
-      if (Array.isArray(kiroCaps.extensionMethods) && kiroCaps.extensionMethods.includes('_kiro/session/compact')) {
+      const hasV3Extensions = Array.isArray(kiroCaps.extensionMethods) && kiroCaps.extensionMethods.length > 0;
+      if (hasV3Extensions && kiroCaps.extensionMethods.includes('_kiro/session/compact')) {
         supportsKiroCompact = true;
       }
-      return { toClient: [msg.error ? enrichErrorIfNeeded(msg) : msg], toAgent: [] };
+      // Verified on kiro-cli 3.11+ v3: concurrent session/prompt cancels active turn and continues cleanly.
+      if (hasV3Extensions) {
+        supportsKiroSteering = true;
+      }
+      if (msg.error) {
+        return { toClient: [enrichErrorIfNeeded(msg)], toAgent: [] };
+      }
+      if (msg.result && typeof msg.result === 'object') {
+        const agentCaps = asRecord(msg.result.agentCapabilities);
+        const sessCaps = asRecord(agentCaps.sessionCapabilities);
+        const topMeta = asRecord(msg.result._meta);
+        const nextResult = {
+          ...msg.result,
+          ...(remoteWorkspace
+            ? {
+                agentCapabilities: {
+                  ...agentCaps,
+                  sessionCapabilities: {
+                    ...sessCaps,
+                    systemPrompt: {},
+                  },
+                },
+              }
+            : {}),
+          ...(supportsKiroSteering
+            ? {
+                _meta: {
+                  ...topMeta,
+                  steering: { supported: true },
+                },
+              }
+            : {}),
+        };
+        return { toClient: [{ ...msg, result: nextResult }], toAgent: [] };
+      }
+      return { toClient: [msg], toAgent: [] };
     }
 
     if (key && pendingRemoteModeLocks.has(key)) {
@@ -1504,9 +1859,16 @@ function createBridgeState(emitCallback, options = {}) {
       return { toClient, toAgent: [] };
     }
 
-    // Handle active session/prompt response (initial, XML recovery, or transient retry).
-    if (key && activePrompt && key === activePrompt.currentRequestIdKey) {
+    // Handle active session/prompt response (initial, steered, XML recovery, or transient retry).
+    if (key && activePrompt && (key === activePrompt.currentRequestIdKey || (activePrompt.pendingRequestKeys && activePrompt.pendingRequestKeys.has(key)))) {
       const promptState = activePrompt;
+      if (promptState.pendingRequestKeys) {
+        promptState.pendingRequestKeys.delete(key);
+        // Drop superseded turn responses when a mid-turn steering prompt is still in flight.
+        if (key !== promptState.latestRequestIdKey && promptState.pendingRequestKeys.size > 0) {
+          return { toClient: [], toAgent: [] };
+        }
+      }
       const trailing = buildTrailingFlushNotification(promptState);
       const toClient = trailing ? [trailing] : [];
 
@@ -1519,8 +1881,12 @@ function createBridgeState(emitCallback, options = {}) {
           const attempt = promptState.transientRetryCount + 1;
           promptState.transientRetryCount = attempt;
           const retryId = `kiro-acp-retry-${++internalPromptSeq}`;
+          const retryKey = idKey(retryId);
           promptState.currentRequestId = retryId;
-          promptState.currentRequestIdKey = idKey(retryId);
+          promptState.currentRequestIdKey = retryKey;
+          promptState.latestRequestId = retryId;
+          promptState.latestRequestIdKey = retryKey;
+          if (promptState.pendingRequestKeys) promptState.pendingRequestKeys.add(retryKey);
           promptState.sawLeakedToolXml = false;
           promptState.streamFilter = createLeakedXmlStreamFilter();
 
@@ -1592,9 +1958,13 @@ function createBridgeState(emitCallback, options = {}) {
         (!stopReason || stopReason === 'end_turn')
       ) {
         const recoveryId = `kiro-acp-recover-${++internalPromptSeq}`;
+        const recoveryKey = idKey(recoveryId);
         promptState.xmlRecoveryUsed = true;
         promptState.currentRequestId = recoveryId;
-        promptState.currentRequestIdKey = idKey(recoveryId);
+        promptState.currentRequestIdKey = recoveryKey;
+        promptState.latestRequestId = recoveryId;
+        promptState.latestRequestIdKey = recoveryKey;
+        if (promptState.pendingRequestKeys) promptState.pendingRequestKeys.add(recoveryKey);
         promptState.sawLeakedToolXml = false;
         promptState.streamFilter = createLeakedXmlStreamFilter();
 
@@ -1952,23 +2322,32 @@ module.exports = {
   CONTINUATION_RETRY_PROMPT_TEXT,
   DEFAULT_CONTEXT_WINDOW_FALLBACK,
   DEFAULT_RETRY_DELAYS_MS,
+  MAX_SYSTEM_PROMPT_BYTES,
   MAX_TRANSIENT_RETRIES,
   RECOVERY_PROMPT_TEXT,
   REMOTE_AGENT_NAME,
+  REMOTE_TOOL_KIND_MAP,
   buildModelConfigOption,
   buildUsageUpdateFromKiroContextInfo,
   buildUsageUpdateFromPercent,
   classifyCindyError,
+  computeRetryDelayMs,
   createBridgeState,
   createLeakedXmlStreamFilter,
+  detectDefaultShellType,
   enrichErrorIfNeeded,
+  escapeRuleExpansion,
   extractCurrentModelId,
+  extractPlanUpdateFromTodoToolCall,
+  extractRetryAfterMs,
   hasPopulatedModelOption,
   isAllowedRemoteToolCall,
   isCompactPromptParams,
   isRetryablePromptError,
   lockConfigOptionsToRemoteMode,
   normalizeModeConfigOptions,
+  parseClientSystemPrompt,
+  resolveWorktreeGitDirs,
   restoreRemoteToolFields,
   sumBreakdownTokens,
 };

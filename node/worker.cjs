@@ -21,6 +21,7 @@ const readline = require('node:readline');
 const {
   classifyModelGroup,
   clearCustomPath,
+  clearResolveCache,
   clearUsageRetryState,
   formatContextShort,
   killTree,
@@ -28,23 +29,42 @@ const {
   parseUsageOutput,
   parseVersion,
   parseWhoami,
+  readEngineMode,
   readLastActiveAt,
   readUsageCache,
   readUsageRetryState,
   resolveKiroChoice,
   runKiroCommand,
   saveCustomPath,
+  saveEngineMode,
   spawnKiro,
   verifyKiroExecutable,
   writeModelCatalogCache,
   writeUsageCache,
   writeUsageRetryState,
 } = require('./resolve-kiro.cjs');
+const {
+  buildAccountEnv,
+  clearIsolationUnverified,
+  getAccountCacheDir,
+  getLoginMethodArgs,
+  hasIsolatedAuthStore,
+  hasVerifiedIsolatedSignIn,
+  isIsolationUnverified,
+  markIsolationUnverified,
+  parseLoginPromptOutput,
+  probeEmptyDirIsolation,
+  validateAccountDir,
+} = require('./kiro-account.cjs');
+const { createCliMaintenance } = require('./cli-maintenance.cjs');
+const { detectDefaultShellType } = require('./bridge.cjs');
 
 const MODEL_PROBE_TIMEOUT_MS = 18000;
 const ASYNC_MODELS_WAIT_MS = 6000;
 const LIST_MODELS_CLI_TIMEOUT_MS = 10000;
 const USAGE_PROBE_TIMEOUT_MS = 15000;
+const LOGIN_TIMEOUT_MS = 10 * 60 * 1000;
+const LOGIN_HEARTBEAT_MS = 10000;
 const USAGE_ACTIVE_WINDOW_MS = 30 * 60 * 1000;
 const USAGE_ACTIVE_TTL_MS = 5 * 60 * 1000;
 const USAGE_IDLE_TTL_MS = 60 * 60 * 1000;
@@ -55,10 +75,12 @@ const VALID_EFFORTS = new Set(['minimal', 'low', 'medium', 'high', 'xhigh', 'max
 const CINDY_MODES = new Set(['default', 'acceptEdits', 'auto', 'plan']);
 
 const activeChildren = new Set();
+const activeLogins = new Map(); // scopeKey -> { child, cancel }
 const inFlightDetects = new Map();
 const inFlightWhoami = new Map();
 const inFlightUsage = new Map();
 let inFlightModels = null;
+let pathOpPending = false;
 
 function trackChild(child) {
   if (child) activeChildren.add(child);
@@ -95,6 +117,38 @@ function notify(method, params) {
   } catch {
     // Ignore notification write errors on shutdown.
   }
+}
+
+const cliMaintenance = createCliMaintenance({
+  resolveKiroChoice,
+  runTrackedCommand,
+  spawnKiro,
+  parseVersion,
+  killTree,
+  notify,
+  clearResolveCache,
+  trackChild,
+  untrackChild,
+});
+
+function resolveAccountScope(params, { mustExist = false } = {}) {
+  const raw = params && typeof params.accountDir === 'string' && params.accountDir.trim()
+    ? params.accountDir.trim()
+    : null;
+  if (!raw) {
+    return { ok: true, accountDir: null, env: null, cacheDir: null, scopeKey: 'default' };
+  }
+  const check = validateAccountDir(raw, { mustExist });
+  if (!check.ok) {
+    return { ok: false, error: check.error };
+  }
+  return {
+    ok: true,
+    accountDir: check.dir,
+    env: buildAccountEnv(check.dir),
+    cacheDir: getAccountCacheDir(check.dir),
+    scopeKey: `acct:${check.dir}`,
+  };
 }
 
 function reply(message) {
@@ -317,6 +371,7 @@ async function detectKiro(options = {}) {
       source: choice.source,
       chosen: choice.chosen,
       version,
+      engineMode: readEngineMode(),
       account: {
         ...account,
         plan: cachedPlan,
@@ -420,11 +475,19 @@ function probeAcpSessionOnce(cliPath, options = {}) {
       }
       if (typeof msg.method === 'string' && msg.id !== undefined && msg.id !== null) {
         try {
-          child.stdin.write(JSON.stringify({
-            jsonrpc: '2.0',
-            id: msg.id,
-            error: { code: -32601, message: 'Method not supported during model probe' },
-          }) + '\n');
+          if (msg.method === '_kiro/terminal/shell_type') {
+            child.stdin.write(JSON.stringify({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { shellType: detectDefaultShellType() },
+            }) + '\n');
+          } else {
+            child.stdin.write(JSON.stringify({
+              jsonrpc: '2.0',
+              id: msg.id,
+              error: { code: -32601, message: 'Method not supported during model probe' },
+            }) + '\n');
+          }
         } catch {
           // ignore
         }
@@ -545,7 +608,7 @@ function probeAcpSessionOnce(cliPath, options = {}) {
   });
 }
 
-async function listModels() {
+async function listModels(params = {}) {
   if (inFlightModels) return inFlightModels;
   const choice = resolveKiroChoice();
   if (!choice.path) {
@@ -553,9 +616,33 @@ async function listModels() {
   }
 
   inFlightModels = (async () => {
+    let scope = resolveAccountScope(params, { mustExist: true });
+    let defaultSignedOut = false;
+
+    if (!scope.ok) {
+      scope = { ok: true, accountDir: null, env: null, cacheDir: null, scopeKey: 'default' };
+    }
+
+    // If probing default account and it is signed out, fall back to a verified isolated account dir if provided.
+    if (!scope.accountDir && Array.isArray(params.signedInAccountDirs) && params.signedInAccountDirs.length > 0) {
+      const defaultWhoami = await queryWhoami(choice.path, { scopeKey: 'default' }).catch(() => ({ signedIn: false }));
+      if (!defaultWhoami.signedIn) {
+        defaultSignedOut = true;
+        for (const candidateDir of params.signedInAccountDirs) {
+          if (hasVerifiedIsolatedSignIn(candidateDir)) {
+            const fallbackScope = resolveAccountScope({ accountDir: candidateDir }, { mustExist: true });
+            if (fallbackScope.ok) {
+              scope = fallbackScope;
+              break;
+            }
+          }
+        }
+      }
+    }
+
     const [acpProbe, cliCatalog] = await Promise.all([
-      probeAcpSessionOnce(choice.path),
-      fetchCliModelCatalog(choice.path).catch(() => ({ models: [], defaultModel: null, contextWindows: {} })),
+      probeAcpSessionOnce(choice.path, { env: scope.env }),
+      fetchCliModelCatalog(choice.path, { env: scope.env }).catch(() => ({ models: [], defaultModel: null, contextWindows: {} })),
     ]);
 
     const catalogMap = new Map();
@@ -577,6 +664,7 @@ async function listModels() {
           defaultMode,
           contextWindows: cliCatalog.contextWindows || {},
           currentModelId: asNonEmptyString(effectiveResult.models && effectiveResult.models.currentModelId) || cliCatalog.defaultModel,
+          ...(defaultSignedOut ? { defaultSignedOut: true } : {}),
         };
       }
     }
@@ -599,6 +687,7 @@ async function listModels() {
         defaultMode: 'default',
         contextWindows: cliCatalog.contextWindows || {},
         currentModelId: cliCatalog.defaultModel,
+        ...(defaultSignedOut ? { defaultSignedOut: true } : {}),
       };
     }
 
@@ -770,6 +859,11 @@ async function fetchUsageInternal({ force = false, knownAccount = null, requestI
 }
 
 async function handleUsage(params, request) {
+  const scope = resolveAccountScope(params, { mustExist: true });
+  if (!scope.ok) return null;
+  if (scope.accountDir && isIsolationUnverified(scope.accountDir)) {
+    return null;
+  }
   const retryTimedOut = Boolean(
     (request && request.cindy && request.cindy.retryTimedOutUsage) ||
     (params && params.force),
@@ -779,15 +873,25 @@ async function handleUsage(params, request) {
     force: retryTimedOut,
     preview,
     requestId: request && request.id !== undefined ? request.id : null,
+    env: scope.env,
+    cacheDir: scope.cacheDir,
+    scopeKey: scope.scopeKey,
   });
   return result && result.usage ? result.usage : null;
 }
 
 async function handleUsageDetail(params) {
+  const scope = resolveAccountScope(params, { mustExist: true });
+  if (!scope.ok) {
+    return { ok: false, error: 'invalid-account-dir', message: scope.error, usage: null, detail: null };
+  }
   try {
     return await fetchUsageInternal({
       force: Boolean(params && params.force),
-      knownAccount: params && params.knownAccount ? params.knownAccount : null,
+      knownAccount: !scope.accountDir && params && params.knownAccount ? params.knownAccount : null,
+      env: scope.env,
+      cacheDir: scope.cacheDir,
+      scopeKey: scope.scopeKey,
     });
   } catch (error) {
     return {
@@ -801,27 +905,57 @@ async function handleUsageDetail(params) {
 }
 
 async function handleSetPath(params) {
+  if (cliMaintenance.isActive() || pathOpPending) {
+    return { ok: false, error: 'busy', detail: 'Another CLI path or update operation is in progress.' };
+  }
   const candidate = asNonEmptyString(params && params.path);
   if (!candidate) {
     return { ok: false, error: 'empty-path', detail: 'Path is required.' };
   }
-  const verified = await verifyKiroExecutable(candidate);
-  if (!verified.ok) {
-    return verified;
+  pathOpPending = true;
+  try {
+    const verified = await verifyKiroExecutable(candidate);
+    if (!verified.ok) {
+      return verified;
+    }
+    saveCustomPath(candidate);
+    return { ok: true, cliPath: candidate, version: verified.version };
+  } finally {
+    pathOpPending = false;
   }
-  saveCustomPath(candidate);
-  return { ok: true, cliPath: candidate, version: verified.version };
 }
 
 async function handleClearPath() {
+  if (cliMaintenance.isActive() || pathOpPending) {
+    return { ok: false, error: 'busy', detail: 'Another CLI path or update operation is in progress.' };
+  }
   clearCustomPath();
   return { ok: true };
 }
 
-async function handleAccountStatus() {
-  const status = await detectKiro();
+async function handleSetEngineMode(params) {
+  const mode = params && typeof params.engineMode === 'string' ? params.engineMode : '';
+  return saveEngineMode(mode);
+}
+
+async function handleAccountStatus(params) {
+  const scope = resolveAccountScope(params, { mustExist: true });
+  if (!scope.ok) {
+    return { state: 'signed-out' };
+  }
+  if (scope.accountDir && isIsolationUnverified(scope.accountDir)) {
+    return { state: 'signed-out' };
+  }
+  const status = await detectKiro({
+    env: scope.env,
+    cacheDir: scope.cacheDir,
+    scopeKey: scope.scopeKey,
+  });
   if (!status.available) return null;
   if (!status.account || !status.account.signedIn) {
+    return { state: 'signed-out' };
+  }
+  if (scope.accountDir && !hasIsolatedAuthStore(scope.accountDir)) {
     return { state: 'signed-out' };
   }
   const identity = {};
@@ -837,12 +971,161 @@ async function handleAccountStatus() {
   };
 }
 
+async function handleAccountLogin(params) {
+  const choice = resolveKiroChoice();
+  if (!choice.path) {
+    return { ok: false, error: 'failed', message: 'kiro-cli is not installed.' };
+  }
+  const loginArgs = getLoginMethodArgs(params && params.methodId);
+  if (!loginArgs) {
+    return { ok: false, error: 'unsupported', message: `Unsupported login method: ${params && params.methodId}` };
+  }
+  const scope = resolveAccountScope(params, { mustExist: false });
+  if (!scope.ok) {
+    return { ok: false, error: 'failed', message: scope.error };
+  }
+  if (activeLogins.has(scope.scopeKey)) {
+    return { ok: false, error: 'busy', message: 'Sign-in is already in progress for this account.' };
+  }
+
+  // Pre-auth isolation check for isolated account dirs: confirm kiro-cli does not leak OS keyring.
+  if (scope.accountDir) {
+    const isolated = await probeEmptyDirIsolation(choice.path, runTrackedCommand, parseWhoami);
+    if (!isolated) {
+      return {
+        ok: false,
+        error: 'failed',
+        message: 'kiro-cli did not honor isolated account directory storage; refusing to risk overwriting the default login.',
+      };
+    }
+    markIsolationUnverified(scope.accountDir);
+  }
+
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawnKiro(choice.path, loginArgs, {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        cwd: os.tmpdir(),
+        env: scope.env,
+      });
+      trackChild(child);
+    } catch (error) {
+      resolve({ ok: false, error: 'failed', message: String(error && error.message ? error.message : error).slice(0, 200) });
+      return;
+    }
+
+    let settled = false;
+    let cancelled = false;
+    let combinedOutput = '';
+    let lastPromptInfo = { url: null, code: null };
+
+    const heartbeat = setInterval(() => {
+      notify('progress', {
+        stage: 'waiting-for-browser',
+        ...(lastPromptInfo.url ? { url: lastPromptInfo.url } : {}),
+        ...(lastPromptInfo.code ? { code: lastPromptInfo.code } : {}),
+      });
+    }, LOGIN_HEARTBEAT_MS);
+    if (heartbeat.unref) heartbeat.unref();
+
+    const finish = (outcome) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearInterval(heartbeat);
+      activeLogins.delete(scope.scopeKey);
+      untrackChild(child);
+      resolve(outcome);
+    };
+
+    const cancel = () => {
+      if (settled) return;
+      cancelled = true;
+      killTree(child, 'SIGTERM');
+      setTimeout(() => killTree(child, 'SIGKILL'), 1000).unref?.();
+      finish({ ok: false, error: 'cancelled', message: 'Sign-in cancelled.' });
+    };
+
+    activeLogins.set(scope.scopeKey, { child, cancel });
+
+    const timer = setTimeout(() => {
+      killTree(child, 'SIGKILL');
+      finish({ ok: false, error: 'timeout', message: 'Sign-in timed out after 10 minutes.' });
+    }, LOGIN_TIMEOUT_MS);
+    if (timer.unref) timer.unref();
+
+    const onOutput = (chunk) => {
+      const str = chunk.toString('utf8');
+      if (combinedOutput.length < 32768) combinedOutput += str;
+      const parsed = parseLoginPromptOutput(combinedOutput);
+      if (parsed.url !== lastPromptInfo.url || parsed.code !== lastPromptInfo.code) {
+        lastPromptInfo = parsed;
+        notify('progress', {
+          stage: 'waiting-for-browser',
+          ...(parsed.url ? { url: parsed.url } : {}),
+          ...(parsed.code ? { code: parsed.code } : {}),
+        });
+      }
+    };
+
+    child.stdout.on('data', onOutput);
+    child.stderr.on('data', onOutput);
+    child.on('error', (error) => {
+      finish({ ok: false, error: 'failed', message: String(error && error.message ? error.message : error).slice(0, 200) });
+    });
+    child.on('close', async (code) => {
+      if (settled || cancelled) return;
+      if (code !== 0) {
+        finish({
+          ok: false,
+          error: 'failed',
+          message: combinedOutput.trim().slice(-200) || `kiro-cli login exited with code ${code}`,
+        });
+        return;
+      }
+      // Verify sign-in actually took effect in the target scope and did not leak into empty dirs.
+      const whoami = await queryWhoami(choice.path, { env: scope.env, scopeKey: scope.scopeKey });
+      if (!whoami.signedIn) {
+        finish({ ok: false, error: 'failed', message: 'kiro-cli login completed but account still reports signed-out.' });
+        return;
+      }
+      if (scope.accountDir) {
+        const stillIsolated = await probeEmptyDirIsolation(choice.path, runTrackedCommand, parseWhoami);
+        if (!stillIsolated || !hasIsolatedAuthStore(scope.accountDir)) {
+          finish({
+            ok: false,
+            error: 'failed',
+            message: 'Post-login isolation verification failed; isolated auth store not verified.',
+          });
+          return;
+        }
+        clearIsolationUnverified(scope.accountDir);
+      }
+      notify('account-ready', {});
+      finish({ ok: true });
+    });
+  });
+}
+
+async function handleAccountLoginCancel(params) {
+  const scope = resolveAccountScope(params, { mustExist: false });
+  if (scope.ok && activeLogins.has(scope.scopeKey)) {
+    activeLogins.get(scope.scopeKey).cancel();
+  } else if (!params || !params.accountDir) {
+    for (const entry of Array.from(activeLogins.values())) {
+      entry.cancel();
+    }
+  }
+  return { ok: true };
+}
+
 async function dispatch(method, params, request) {
   switch (method) {
     case 'detect':
-      return detectKiro();
+      return detectKiro({ noCache: Boolean(params && params.force) });
     case 'listModels':
-      return listModels();
+      return listModels(params || {});
     case 'usage':
       return handleUsage(params, request);
     case 'usageDetail':
@@ -851,8 +1134,16 @@ async function dispatch(method, params, request) {
       return handleSetPath(params);
     case 'clearPath':
       return handleClearPath();
+    case 'setEngineMode':
+      return handleSetEngineMode(params);
     case 'accountStatus':
       return handleAccountStatus(params);
+    case 'accountLogin':
+      return handleAccountLogin(params);
+    case 'accountLoginCancel':
+      return handleAccountLoginCancel(params);
+    case 'cliMaintenance':
+      return cliMaintenance.handle(params);
     default: {
       const err = new Error(`Method not found: ${method}`);
       err.code = -32601;

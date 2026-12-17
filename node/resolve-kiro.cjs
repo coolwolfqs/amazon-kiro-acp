@@ -152,6 +152,45 @@ function clearCustomPath() {
   }
 }
 
+const VALID_ENGINE_MODES = new Set(['auto', 'v3', 'v2']);
+
+function readEngineMode() {
+  const cfg = readConfig();
+  const raw = typeof cfg.engineMode === 'string' ? cfg.engineMode.trim().toLowerCase() : '';
+  return VALID_ENGINE_MODES.has(raw) ? raw : 'auto';
+}
+
+function saveEngineMode(mode) {
+  const normalized = typeof mode === 'string' ? mode.trim().toLowerCase() : '';
+  if (!VALID_ENGINE_MODES.has(normalized)) {
+    return { ok: false, error: 'invalid-engine-mode', detail: 'Engine mode must be auto, v3, or v2.' };
+  }
+  const cfg = readConfig();
+  if (normalized === 'auto') {
+    delete cfg.engineMode;
+  } else {
+    cfg.engineMode = normalized;
+  }
+  if (Object.keys(cfg).length === 0) {
+    try { fs.rmSync(getConfigFilePath(), { force: true }); } catch { /* ignore */ }
+    clearResolveCache();
+  } else {
+    writeConfig(cfg);
+  }
+  return { ok: true, engineMode: normalized };
+}
+
+function isVersionAtLeast(versionStr, minMajor, minMinor = 0, minPatch = 0) {
+  const m = String(versionStr || '').trim().match(/^v?(\d+)\.(\d+)\.(\d+)/);
+  if (!m) return false;
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  const patch = Number(m[3]);
+  if (major !== minMajor) return major > minMajor;
+  if (minor !== minMinor) return minor > minMinor;
+  return patch >= minPatch;
+}
+
 function readUsageCache(baseDir) {
   return readJsonFile(getUsageCacheFilePath(baseDir));
 }
@@ -242,36 +281,88 @@ function writeModelCatalogCache(catalog) {
   }
 }
 
-function isExecutableFile(candidate) {
+const WIN_ALLOWED_EXTENSIONS = new Set(['.exe', '.cmd', '.bat']);
+const WIN_UNSAFE_CMD_CHARS_RE = /["%!^&|<>\r\n]/;
+
+function isWindowsBatchShim(filePath) {
+  if (typeof filePath !== 'string') return false;
+  const ext = path.extname(filePath).toLowerCase();
+  return ext === '.cmd' || ext === '.bat';
+}
+
+function isExecutableFile(candidate, platform = process.platform) {
   if (!candidate || typeof candidate !== 'string') return false;
   try {
     const stat = fs.statSync(candidate);
     if (!stat.isFile()) return false;
-    if (process.platform !== 'win32') {
-      fs.accessSync(candidate, fs.constants.X_OK);
+    if (platform === 'win32') {
+      const ext = path.extname(candidate).toLowerCase();
+      return WIN_ALLOWED_EXTENSIONS.has(ext);
     }
+    fs.accessSync(candidate, fs.constants.X_OK);
     return true;
   } catch {
     return false;
   }
 }
 
-function getExtraBinDirs() {
-  const home = os.homedir();
-  if (process.platform === 'win32') {
-    const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+function collectVersionManagerBins(home) {
+  const dirs = [];
+  const nvmDir = process.env.NVM_DIR || path.join(home, '.nvm');
+  const nvmVersions = path.join(nvmDir, 'versions', 'node');
+  try {
+    if (fs.existsSync(nvmVersions)) {
+      const entries = fs.readdirSync(nvmVersions)
+        .filter((name) => /^v\d+\./.test(name))
+        .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
+        .slice(0, 8);
+      for (const name of entries) {
+        dirs.push(path.join(nvmVersions, name, 'bin'));
+      }
+    }
+  } catch {
+    // Ignore unreadable nvm directory.
+  }
+  return dirs;
+}
+
+function getExtraBinDirs(platform = process.platform, home = os.homedir(), env = process.env) {
+  if (platform === 'win32') {
+    const localAppData = env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+    const appData = env.APPDATA || path.join(home, 'AppData', 'Roaming');
+    const programFiles = env.ProgramFiles || 'C:\\Program Files';
+    const programData = env.ProgramData || 'C:\\ProgramData';
     return [
       path.join(localAppData, 'Programs', 'Kiro', 'bin'),
       path.join(localAppData, 'Programs', 'kiro-cli', 'bin'),
+      path.join(localAppData, 'Microsoft', 'WinGet', 'Links'),
+      path.join(home, 'scoop', 'shims'),
+      path.join(programData, 'chocolatey', 'bin'),
+      path.join(programFiles, 'Kiro', 'bin'),
+      path.join(appData, 'npm'),
+      path.join(localAppData, 'Volta', 'bin'),
+      path.join(localAppData, 'pnpm'),
       path.join(home, '.local', 'bin'),
       path.join(home, '.cargo', 'bin'),
     ];
   }
   return [
     path.join(home, '.local', 'bin'),
+    path.join(home, 'bin'),
     '/opt/homebrew/bin',
     '/usr/local/bin',
+    '/home/linuxbrew/.linuxbrew/bin',
     path.join(home, '.cargo', 'bin'),
+    path.join(home, '.nix-profile', 'bin'),
+    '/nix/var/nix/profiles/default/bin',
+    '/snap/bin',
+    path.join(home, '.local', 'share', 'mise', 'shims'),
+    path.join(home, '.asdf', 'shims'),
+    path.join(home, '.volta', 'bin'),
+    path.join(home, '.bun', 'bin'),
+    path.join(home, 'Library', 'pnpm'),
+    path.join(home, '.local', 'share', 'pnpm'),
+    ...collectVersionManagerBins(home),
     '/usr/bin',
   ];
 }
@@ -300,9 +391,9 @@ function buildChildEnv(cliPath, extraEnv) {
   return env;
 }
 
-function getExecutableNames() {
-  if (process.platform === 'win32') {
-    return ['kiro-cli.exe', 'kiro-cli.cmd', 'kiro-cli'];
+function getExecutableNames(platform = process.platform) {
+  if (platform === 'win32') {
+    return ['kiro-cli.exe', 'kiro-cli.cmd', 'kiro-cli.bat'];
   }
   return ['kiro-cli'];
 }
@@ -403,8 +494,36 @@ function killTree(child, signal) {
   }
 }
 
+function buildWindowsCmdSpawnSpec(cliPath, args, env = process.env) {
+  if (WIN_UNSAFE_CMD_CHARS_RE.test(cliPath)) {
+    throw new Error('Windows batch wrapper path contains unsafe shell characters.');
+  }
+  const safeArgs = [];
+  for (const arg of args || []) {
+    const str = String(arg);
+    if (WIN_UNSAFE_CMD_CHARS_RE.test(str)) {
+      throw new Error(`Argument contains unsafe cmd.exe metacharacters: ${str.slice(0, 64)}`);
+    }
+    safeArgs.push(JSON.stringify(str));
+  }
+  const comSpec = env.ComSpec || path.join(env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe');
+  const commandLine = `${JSON.stringify(cliPath)}${safeArgs.length ? ' ' + safeArgs.join(' ') : ''}`;
+  return { command: comSpec, args: ['/d', '/s', '/c', `"${commandLine}"`] };
+}
+
 function spawnKiro(cliPath, args, options = {}) {
   const baseEnv = buildChildEnv(cliPath, options.env);
+  if (process.platform === 'win32' && isWindowsBatchShim(cliPath)) {
+    const spec = buildWindowsCmdSpawnSpec(cliPath, args, baseEnv);
+    return spawn(spec.command, spec.args, {
+      stdio: options.stdio || ['pipe', 'pipe', 'pipe'],
+      cwd: options.cwd,
+      env: baseEnv,
+      shell: false,
+      windowsVerbatimArguments: true,
+      windowsHide: true,
+    });
+  }
   const useProcessGroup = process.platform !== 'win32' && options.processGroup !== false;
   return spawn(cliPath, args, {
     stdio: options.stdio || ['pipe', 'pipe', 'pipe'],
@@ -836,6 +955,7 @@ async function verifyKiroExecutable(cliPath) {
 
 module.exports = {
   buildChildEnv,
+  buildWindowsCmdSpawnSpec,
   classifyModelGroup,
   cleanupStaleTempDirs,
   clearCustomPath,
@@ -846,16 +966,21 @@ module.exports = {
   getActivityFilePath,
   getConfigDir,
   getConfigFilePath,
+  getExecutableNames,
+  getExtraBinDirs,
   getModelCatalogFilePath,
   getUsageCacheFilePath,
   getUsageRetryFilePath,
   isExecutableFile,
+  isVersionAtLeast,
+  isWindowsBatchShim,
   killTree,
   parseListModelsJson,
   parseUsageOutput,
   parseVersion,
   parseWhoami,
   readConfig,
+  readEngineMode,
   readJsonFile,
   readLastActiveAt,
   readModelCatalogCache,
@@ -865,6 +990,7 @@ module.exports = {
   resolveKiroChoice,
   runKiroCommand,
   saveCustomPath,
+  saveEngineMode,
   spawnKiro,
   touchActiveTimestamp,
   verifyKiroExecutable,

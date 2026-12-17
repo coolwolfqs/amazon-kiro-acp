@@ -28,13 +28,13 @@
       gap: 8px;
       flex-wrap: wrap;
     }
-    .lang-switch {
+    .lang-switch, .seg-switch {
       display: inline-flex;
       border: 1px solid var(--border-default, rgba(127, 127, 127, 0.3));
       border-radius: 7px;
       overflow: hidden;
     }
-    .lang-btn {
+    .lang-btn, .seg-btn {
       padding: 3px 9px;
       border: none;
       border-radius: 0;
@@ -43,10 +43,10 @@
       font-size: 11.5px;
       cursor: pointer;
     }
-    .lang-btn + .lang-btn {
+    .lang-btn + .lang-btn, .seg-btn + .seg-btn {
       border-left: 1px solid var(--border-default, rgba(127, 127, 127, 0.25));
     }
-    .lang-btn.active {
+    .lang-btn.active, .seg-btn.active {
       background: var(--accent, #2563eb);
       color: #ffffff;
       font-weight: 500;
@@ -94,7 +94,7 @@
       border-color: var(--danger, rgba(207, 34, 46, 0.4));
     }
     .badge.plan {
-      color: #2563eb;
+      color: var(--accent, #2563eb);
       border-color: rgba(37, 99, 235, 0.45);
     }
     .meta {
@@ -167,6 +167,20 @@
       font-size: 11.5px;
       color: var(--text-secondary, #656d76);
       flex-wrap: wrap;
+    }
+    .log-box {
+      margin: 0;
+      padding: 8px 10px;
+      max-height: 140px;
+      overflow-y: auto;
+      border-radius: 7px;
+      border: 1px solid var(--border-default, rgba(127, 127, 127, 0.25));
+      background: rgba(127, 127, 127, 0.06);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11.5px;
+      line-height: 1.45;
+      white-space: pre-wrap;
+      word-break: break-word;
     }
     .guide-list {
       margin: 0;
@@ -247,6 +261,8 @@
         <button class="lang-btn active" id="btn-lang-auto" type="button">Auto</button>
         <button class="lang-btn" id="btn-lang-zh" type="button">中文</button>
         <button class="lang-btn" id="btn-lang-en" type="button">EN</button>
+        <button class="lang-btn" id="btn-lang-ja" type="button">日本語</button>
+        <button class="lang-btn" id="btn-lang-ko" type="button">한국어</button>
       </div>
     </div>
 
@@ -268,9 +284,13 @@
       <p class="feedback err" id="status-detail" hidden></p>
       <div class="actions">
         <button id="btn-recheck" type="button">Check again</button>
+        <button id="btn-check-update" type="button">Check updates</button>
+        <button id="btn-run-update" class="primary" type="button" hidden>Update kiro-cli</button>
         <button id="btn-open-providers" type="button" hidden>Open Model Providers</button>
       </div>
-      <p class="muted" id="t-provider-hint">Manage Amazon Kiro models, quota, and default selection under Settings → Model Providers → Amazon Kiro.</p>
+      <p class="feedback" id="cli-feedback" hidden></p>
+      <pre class="log-box" id="cli-log" hidden></pre>
+      <p class="muted" id="t-provider-hint">Manage Amazon Kiro accounts, models, quota, and default selection under Settings → Model Providers → Amazon Kiro.</p>
     </section>
 
     <section class="card" id="usage-card">
@@ -288,10 +308,23 @@
     </section>
 
     <section class="card">
+      <div class="row">
+        <span class="title" id="t-engine-title">Local ACP Engine</span>
+        <div class="seg-switch" role="group" aria-label="ACP Engine Mode">
+          <button class="seg-btn active" id="btn-engine-auto" type="button">Auto (v3)</button>
+          <button class="seg-btn" id="btn-engine-v3" type="button">v3</button>
+          <button class="seg-btn" id="btn-engine-v2" type="button">v2</button>
+        </div>
+      </div>
+      <p class="muted" id="t-engine-desc">Auto uses Kiro v3 engine for live context ring, /compact, mid-turn steering, and plan checklists. Switch to v2 only for legacy compatibility.</p>
+      <p class="feedback" id="engine-feedback" hidden></p>
+    </section>
+
+    <section class="card">
       <div class="title" id="t-custom-path-title">Custom kiro-cli Path (Optional)</div>
-      <p class="muted" id="t-custom-path-desc">Leave blank for automatic detection (PATH and ~/.local/bin). Specify an absolute path if kiro-cli is installed elsewhere.</p>
+      <p class="muted" id="t-custom-path-desc">Leave blank for automatic detection (PATH, ~/.local/bin, Homebrew, Scoop, WinGet). Specify an absolute path if kiro-cli is installed elsewhere.</p>
       <div class="actions">
-        <input id="input-path" type="text" placeholder="/Users/you/.local/bin/kiro-cli" autocomplete="off" spellcheck="false">
+        <input id="input-path" type="text" placeholder="Full path to kiro-cli" autocomplete="off" spellcheck="false">
         <button id="btn-save-path" class="primary" type="button">Save path</button>
         <button id="btn-clear-path" type="button">Auto-detect</button>
       </div>
@@ -305,6 +338,7 @@
         <li id="t-guide-2"></li>
         <li id="t-guide-3"></li>
         <li id="t-guide-4"></li>
+        <li id="t-guide-5"></li>
       </ul>
       <p class="muted">
         <a id="t-setup-link" href="https://kiro.dev/cli/">Kiro CLI documentation ↗</a>
